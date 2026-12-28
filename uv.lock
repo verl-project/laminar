@@ -11,7 +11,10 @@ supported-markers = [
 ]
 
 [manifest]
-constraints = [{ name = "numpy", specifier = "<2.5" }]
+constraints = [
+    { name = "flash-attn", specifier = "==2.8.3+cute.split.d51a4a1", index = "https://verl-project.github.io/verl-wheelhouse/cu130/torch2.13/simple/" },
+    { name = "numpy", specifier = "<2.5" },
+]
 overrides = [
     { name = "flash-attn-4", marker = "platform_machine == 'flash-attn-4-excluded'" },
     { name = "kernels", specifier = ">=0.14.1,<0.15" },
@@ -939,15 +942,15 @@ wheels = [
 
 [[package]]
 name = "flash-attn"
-version = "2.8.3"
+version = "2.8.3+cute.split.d51a4a1"
 source = { registry = "https://verl-project.github.io/verl-wheelhouse/cu130/torch2.13/simple/" }
 dependencies = [
     { name = "einops" },
     { name = "torch" },
 ]
 wheels = [
-    { url = "https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3-cp312-cp312-linux_aarch64.whl" },
-    { url = "https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3-cp312-cp312-linux_x86_64.whl" },
+    { url = "https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3%2Bcute.split.d51a4a1-cp312-cp312-linux_aarch64.whl" },
+    { url = "https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3%2Bcute.split.d51a4a1-cp312-cp312-linux_x86_64.whl" },
 ]
 
 [[package]]

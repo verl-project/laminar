@@ -214,6 +214,7 @@ override-dependencies = [
 ]
 constraint-dependencies = [
     "numpy<2.5",
+    "flash-attn==2.8.3+cute.split.d51a4a1",
 ]
 
 [[tool.uv.dependency-metadata]]
