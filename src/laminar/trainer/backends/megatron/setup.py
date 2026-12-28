@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 import os
 import random
@@ -14,11 +15,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 import torch.distributed as dist
+
+if TYPE_CHECKING:
+    from .engine import MegatronEngine
 
 
 @dataclass(frozen=True)
@@ -276,3 +280,28 @@ def build_megatron(config: MegatronConfig) -> MegatronState:
         group["betas"] = (config.adam_beta1, config.adam_beta2)
         group["eps"] = config.adam_eps
     return state
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("Megatron")
+    group.add_argument("--model-path", required=True)
+    group.add_argument("--checkpoint-dir", required=True)
+    group.add_argument("--resume-from")
+    for name in ("tp", "pp", "cp", "ep"):
+        group.add_argument(f"--{name}", type=int, default=getattr(MegatronConfig, name))
+    for name in ("lr", "weight_decay", "clip_grad", "adam_beta1", "adam_beta2", "adam_eps"):
+        group.add_argument(f"--{name.replace('_', '-')}", type=float, default=getattr(MegatronConfig, name))
+    group.add_argument("--seed", type=int, default=MegatronConfig.seed)
+    group.add_argument(
+        "--distributed-timeout", type=float, default=MegatronConfig.distributed_timeout, metavar="SECONDS"
+    )
+    group.add_argument("--recompute-granularity", choices=["full", "selective"])
+    group.add_argument("--recompute-method", choices=["uniform", "block"])
+    group.add_argument("--recompute-num-layers", type=int)
+
+
+def build_engine(**kwargs) -> MegatronEngine:
+    # The engine consumes MegatronState from this module.
+    from .engine import MegatronEngine
+
+    return MegatronEngine(build_megatron(MegatronConfig(**kwargs)))

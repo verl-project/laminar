@@ -28,22 +28,22 @@ def launch(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("selector", [[], ["--backend", "megatron"]])
 def test_megatron_startup_with_and_without_selector(launch, monkeypatch, selector):
-    from laminar.trainer.backends import megatron
+    from laminar.trainer.backends.megatron import engine, setup
 
     build = Mock()
-    monkeypatch.setattr(megatron, "build_megatron", build)
-    monkeypatch.setattr(megatron, "MegatronEngine", Mock())
+    monkeypatch.setattr(setup, "build_megatron", build)
+    monkeypatch.setattr(engine, "MegatronEngine", Mock())
     session = launch("--model-path", "hf", "--checkpoint-dir", "ckpt", *selector, "--tp", "2", "--lr", "1e-5")
-    build.assert_called_once_with(megatron.MegatronConfig("hf", "ckpt", tp=2, lr=1e-5))
-    assert session.engine is megatron.MegatronEngine.return_value
+    build.assert_called_once_with(setup.MegatronConfig("hf", "ckpt", tp=2, lr=1e-5))
+    assert session.engine is engine.MegatronEngine.return_value
 
 
 def test_megatron_optimizer_flags(launch, monkeypatch):
-    from laminar.trainer.backends import megatron
+    from laminar.trainer.backends.megatron import engine, setup
 
     build = Mock()
-    monkeypatch.setattr(megatron, "build_megatron", build)
-    monkeypatch.setattr(megatron, "MegatronEngine", Mock())
+    monkeypatch.setattr(setup, "build_megatron", build)
+    monkeypatch.setattr(engine, "MegatronEngine", Mock())
     args = ["--model-path", "hf", "--checkpoint-dir", "ckpt"]
     launch(*args)
     config = build.call_args.args[0]
@@ -54,11 +54,11 @@ def test_megatron_optimizer_flags(launch, monkeypatch):
 
 
 def test_megatron_distributed_timeout_and_full_recomputation(launch, monkeypatch):
-    from laminar.trainer.backends import megatron
+    from laminar.trainer.backends.megatron import engine, setup
 
     build = Mock()
-    monkeypatch.setattr(megatron, "build_megatron", build)
-    monkeypatch.setattr(megatron, "MegatronEngine", Mock())
+    monkeypatch.setattr(setup, "build_megatron", build)
+    monkeypatch.setattr(engine, "MegatronEngine", Mock())
     launch(
         "--model-path",
         "hf",
