@@ -19,7 +19,7 @@ from tensordict import TensorDict
 
 from laminar.data import FileStorage, NeoTensorDict
 from laminar.trainer import TrainerClient, TrainerError
-from laminar.trainer.backends.megatron.engine import _cp_logprobs, _cp_slice
+from laminar.trainer.backends.megatron.engine import _cp_logprobs
 from laminar.trainer.losses import compute_loss
 from laminar.trainer.worker import RequestDataset, WorkerSession, _finish, run_worker
 from test_trainer_http_on_cpu import serve_trainer
@@ -186,7 +186,8 @@ def _worker(rank, url, root):
         _check_distributed_preflight(rank, group, FileStorage(root))
         # Check the same mirrored sequence layout used by Megatron CP.
         full = torch.arange(16, dtype=torch.float32).view(2, 8)
-        local = _cp_slice(full, rank, 2).requires_grad_()
+        indices = ([0, 1, 6, 7], [2, 3, 4, 5])[rank]
+        local = full[:, indices].requires_grad_()
         joined = _cp_logprobs(local, group)
         torch.testing.assert_close(joined, full)
         joined.square().sum().backward()

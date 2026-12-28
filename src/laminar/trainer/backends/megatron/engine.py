@@ -19,14 +19,6 @@ from ...validation import validate_batch, validate_optim_params, validate_option
 from .setup import MegatronState
 
 
-def _cp_slice(tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
-    """Pair the first and last chunks to balance causal attention work across CP."""
-    if size == 1:
-        return tensor
-    chunks = tensor.chunk(2 * size, dim=1)
-    return torch.cat((chunks[rank], chunks[-rank - 1]), dim=1)
-
-
 def _cp_logprobs(local: torch.Tensor, group) -> torch.Tensor:
     """GSPO needs the whole sequence, but each CP rank differentiates its own tokens only."""
     if group.size() == 1:
@@ -102,7 +94,8 @@ class MegatronEngine:
 
         validate_options(loss_fn, {"temperature": temperature, **kwargs})
         cp = self.cp_group
-        multiple = self.tp_group.size() * (2 * cp.size() if cp.size() > 1 else 1)
+        cp_size = cp.size()
+        multiple = self.tp_group.size() * (2 * cp_size if cp_size > 1 else 1)
         # The worker preflights the entire PP shard before scheduling. Keep the normal path lazy.
         checked = ((batch, None if self.shape_only else validate_batch(batch, loss_fn)) for batch in batches)
         first, layout = next(checked)
@@ -118,9 +111,19 @@ class MegatronEngine:
             tokens, positions, labels, indices, valid = prepare_tokens(
                 batch, multiple, layout=layout, trim_padding=self.trim_padding
             )
+            if cp_size > 1:
+                from megatron.core.utils import get_batch_on_this_cp_rank
+
+                # Only model inputs use Megatron's zigzag layout. Response indices
+                # and loss fields still refer to the reconstructed full sequence.
+                shard = get_batch_on_this_cp_rank(
+                    {"tokens": tokens, "position_ids": positions, "labels": labels},
+                    is_hybrid_cp=False,
+                    cp_group=cp,
+                )
+                tokens, positions, labels = shard["tokens"], shard["position_ids"], shard["labels"]
             tokens, positions, labels = (
-                _cp_slice(tensor, cp.rank(), cp.size()).to(self.device, non_blocking=True)
-                for tensor in (tokens, positions, labels)
+                tensor.to(self.device, non_blocking=True) for tensor in (tokens, positions, labels)
             )
             logits = model(tokens, positions, attention_mask=None, runtime_gather_output=False)
 

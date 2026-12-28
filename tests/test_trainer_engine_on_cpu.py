@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from tensordict import TensorDict
 
+from laminar.trainer.backends.megatron import engine as engine_module
 from laminar.trainer.backends.megatron.engine import MegatronEngine
 from laminar.trainer.backends.megatron.setup import MegatronConfig, MegatronState
 
@@ -128,6 +129,35 @@ def test_temperature_division_in_fp32_and_different_microbatch_widths(engine):
     expected = expected[batch["input_ids"][:, :-1], batch["input_ids"][:, 1:]]
     torch.testing.assert_close(output, expected.masked_fill(~batch["response_mask"].bool(), 0))
     assert metrics["tokens"] == 4
+
+
+def test_cp_delegates_model_inputs_without_slicing_response_indices(engine, monkeypatch):
+    cp = engine.cp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    selected = {
+        "tokens": torch.tensor([[0, 3]]),
+        "position_ids": torch.tensor([[0, 3]]),
+        "labels": torch.tensor([[1, 0]]),
+    }
+    partition = Mock(return_value=selected)
+    monkeypatch.setattr(sys.modules["megatron.core.utils"], "get_batch_on_this_cp_rank", partition, raising=False)
+    full_scores = engine.state.model[0].table.detach().log_softmax(-1)[[0, 1, 2, 3], [1, 2, 3, 0]].unsqueeze(0)
+    gather = Mock(return_value=full_scores)
+    monkeypatch.setattr(engine_module, "_cp_logprobs", gather)
+    batch = TensorDict({"input_ids": torch.tensor([[0, 1, 2, 3]]), "response_mask": torch.ones(1, 3)}, [1])
+
+    output, metrics = engine.compute(batch, "cross_entropy", forward_only=True)
+
+    partition.assert_called_once()
+    (model_inputs,), kwargs = partition.call_args
+    assert kwargs == {"is_hybrid_cp": False, "cp_group": cp}
+    assert model_inputs.keys() == {"tokens", "position_ids", "labels"}
+    torch.testing.assert_close(model_inputs["tokens"], batch["input_ids"])
+    torch.testing.assert_close(model_inputs["position_ids"], torch.arange(4).unsqueeze(0))
+    torch.testing.assert_close(model_inputs["labels"], torch.tensor([[1, 2, 3, 0]]))
+    gather.assert_called_once()
+    torch.testing.assert_close(gather.call_args.args[0], full_scores[:, [0, 3]])
+    torch.testing.assert_close(output, full_scores[:, :3])
+    assert metrics["tokens"] == 3
 
 
 def test_policy_accepts_integer_advantages_and_boolean_weights(engine):
