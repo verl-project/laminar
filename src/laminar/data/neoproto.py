@@ -1,7 +1,7 @@
 # Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
 # SPDX-License-Identifier: Apache-2.0
 
-"""Metadata-only trainer batches backed by a shared directory of immutable CPU tensors."""
+"""Metadata-only tensor batches backed by a shared directory of immutable CPU tensors."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ class _Span:
 
 @dataclass(frozen=True)
 class TensorRef:
-    """Ordered row ranges, possibly spanning multiple worker outputs."""
+    """Ordered row ranges, possibly spanning multiple stored tensors."""
 
     spans: tuple[_Span, ...]
 

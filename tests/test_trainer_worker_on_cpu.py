@@ -17,7 +17,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from tensordict import TensorDict
 
-from laminar.trainer import FileStorage, NeoTensorDict, TrainerClient, TrainerError
+from laminar.data import FileStorage, NeoTensorDict
+from laminar.trainer import TrainerClient, TrainerError
 from laminar.trainer.backends.megatron.engine import _cp_logprobs, _cp_slice
 from laminar.trainer.losses import compute_loss
 from laminar.trainer.worker import RequestDataset, WorkerSession, _finish, run_worker

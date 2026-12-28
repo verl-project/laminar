@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from typing import Any, Literal, Protocol
 
-from .storage import NeoTensorDict
+from laminar.data import NeoTensorDict
 
 
 class TrainerFuture[T](Protocol):

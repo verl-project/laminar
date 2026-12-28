@@ -27,7 +27,7 @@ Laminar 提供独立的 Trainer Service。Megatron 后端已实现，veOmni 后�
 
 ### 1.2 Batch 字段
 
-`batch` 的类型是 [`NeoTensorDict`](../src/laminar/trainer/storage.py)。它继承自 `NeoProto`，按字段名保存指向存储中张量的引用。要创建包含 `B` 条样本的 batch，先准备一个 `batch_size=[B]`、字段不嵌套的 `TensorDict`，再调用 `NeoTensorDict.from_tensordict(data, storage)`。切片与原 batch 共享存储中的张量。调用 `to_local()` 或 `materialize()` 可将张量读入本地 `TensorDict`。
+`batch` 的类型是 [`NeoTensorDict`](../src/laminar/data/neoproto.py)。它继承自 `NeoProto`，按字段名保存指向存储中张量的引用。要创建包含 `B` 条样本的 batch，先准备一个 `batch_size=[B]`、字段不嵌套的 `TensorDict`，再调用 `NeoTensorDict.from_tensordict(data, storage)`。切片与原 batch 共享存储中的张量。调用 `to_local()` 或 `materialize()` 可将张量读入本地 `TensorDict`。
 
 每行是一条序列，含填充位置在内的长度为 `S`。`input_ids` 的最后 `R` 列构成回复窗口（`0 < R <= S`）。以下字段适用于 `forward`、`forward_backward` 和 `train_step`。
 
@@ -223,7 +223,8 @@ torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
 import torch
 from tensordict import TensorDict
 
-from laminar.trainer import FileStorage, NeoTensorDict, TrainerClient
+from laminar.data import FileStorage, NeoTensorDict
+from laminar.trainer import TrainerClient
 
 storage = FileStorage("/tmp/laminar/tensors")
 data = TensorDict(

@@ -17,7 +17,8 @@ import torch
 import uvicorn
 from tensordict import TensorDict
 
-from laminar.trainer import FileStorage, NeoTensorDict, TrainerClient, TrainerError, server
+from laminar.data import FileStorage, NeoTensorDict
+from laminar.trainer import TrainerClient, TrainerError, server
 from laminar.trainer.client import http_client
 from laminar.trainer.server import create_app
 

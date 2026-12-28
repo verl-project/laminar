@@ -10,7 +10,7 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from laminar.trainer.storage import FileStorage, NeoProto, NeoTensorDict
+from laminar.data import FileStorage, NeoProto, NeoTensorDict
 
 
 def test_transport_is_metadata_only(tmp_path):

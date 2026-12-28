@@ -14,6 +14,8 @@ from typing import Literal
 
 import httpx
 
+from laminar.data import FileStorage, NeoTensorDict
+
 from .api import (
     ForwardBackwardOutput,
     OptimStepResponse,
@@ -21,7 +23,6 @@ from .api import (
     TrainerFuture,
     TrainStepOutput,
 )
-from .storage import FileStorage, NeoTensorDict
 
 
 class TrainerError(RuntimeError):

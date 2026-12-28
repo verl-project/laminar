@@ -27,7 +27,7 @@ Suppose you start with no accumulated gradients and call `forward_backward(A, "p
 
 ### 1.2 Batch fields
 
-Pass a [`NeoTensorDict`](../src/laminar/trainer/storage.py) as `batch`. This `NeoProto` subclass maps field names to storage references. To create a batch of `B` samples, call `NeoTensorDict.from_tensordict(data, storage)` with a flat `TensorDict` of `batch_size=[B]`. Slices share the stored tensors. Call `to_local()` or `materialize()` to read them into a local `TensorDict`.
+Pass a [`NeoTensorDict`](../src/laminar/data/neoproto.py) as `batch`. This `NeoProto` subclass maps field names to storage references. To create a batch of `B` samples, call `NeoTensorDict.from_tensordict(data, storage)` with a flat `TensorDict` of `batch_size=[B]`. Slices share the stored tensors. Call `to_local()` or `materialize()` to read them into a local `TensorDict`.
 
 Each row contains one sequence of length `S`, including padding. The last `R` columns of `input_ids` form the response window (`0 < R <= S`). The following fields apply to `forward`, `forward_backward`, and `train_step`.
 
@@ -223,7 +223,8 @@ torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
 import torch
 from tensordict import TensorDict
 
-from laminar.trainer import FileStorage, NeoTensorDict, TrainerClient
+from laminar.data import FileStorage, NeoTensorDict
+from laminar.trainer import TrainerClient
 
 storage = FileStorage("/tmp/laminar/tensors")
 data = TensorDict(

@@ -23,9 +23,10 @@ import torch.distributed as dist
 from tensordict import TensorDict
 from torch.utils.data import IterableDataset
 
+from laminar.data import FileStorage, NeoTensorDict
+
 from . import backends
 from .client import http_client
-from .storage import FileStorage, NeoTensorDict
 from .validation import validate_batch, validate_optim_params, validate_options
 
 
