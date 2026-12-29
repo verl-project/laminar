@@ -27,7 +27,7 @@ Suppose you start with no accumulated gradients and call `forward_backward(A, "p
 
 ### 1.2 Batch fields
 
-Pass a [`NeoTensorDict`](../src/laminar/data/neoproto.py) as `batch`. This `NeoProto` subclass maps field names to storage references. To create a batch of `B` samples, call `NeoTensorDict.from_tensordict(data, storage)` with a flat `TensorDict` of `batch_size=[B]`. Slices share the stored tensors. Call `to_local()` or `materialize()` to read them into a local `TensorDict`.
+Pass a [`NeoTensorDict`](../src/laminar/data/neoproto.py) as `batch`. This `NeoProto` subclass maps field names to tensor references. At client startup, import `initialize_storage` and `NeoTensorDict` from `laminar.data` and call `initialize_storage()` before creating any references (see [storage configuration](#tensor-storage)). To create a batch of `B` samples, pass a flat `TensorDict` with `batch_size=[B]` to `NeoTensorDict.from_tensordict(data)`. Call `to_local()` or `materialize()` to read the referenced tensors into a local `TensorDict`.
 
 Each row contains one sequence of length `S`, including padding. The last `R` columns of `input_ids` form the response window (`0 < R <= S`). The following fields apply to `forward`, `forward_backward`, and `train_step`.
 
@@ -61,7 +61,7 @@ result = await trainer.forward(batch, loss_fn="cross_entropy")
 batch["old_log_probs"] = result.loss_fn_outputs["logprobs"]
 ```
 
-Keep the referenced files until every request using `old_log_probs` has finished. Calling `result.loss_fn_outputs.release()` deletes them.
+Assigning the reference borrows the stored tensors; it does not transfer ownership to `batch`. Keep `result.loss_fn_outputs` until every request using `old_log_probs` has finished, then call `result.loss_fn_outputs.release()`. Calling `batch.release()` does not delete the borrowed tensors.
 
 Pass these options to `forward`, `forward_backward`, or `train_step` as keyword arguments. The trainer validates every supplied option and ignores valid options that do not apply to the selected loss. Numeric values must be finite. Unknown names, strings and booleans are rejected.
 
@@ -123,11 +123,11 @@ flowchart LR
         R -->|"Return result or error via /internal/result"| H
     end
     C["Laminar Client"] <-->|"HTTP"| H
-    C <-->|"Write inputs and read outputs"| S[("Storage")]
+    C <-->|"Write inputs and read outputs"| S[("Tensor stores")]
     Workers <-->|"Read and write tensors"| S
 ```
 
-The client and workers exchange tensor data through shared storage. HTTP carries commands, storage references, scalar arguments, metrics, and errors.
+The client and workers read and write tensor data directly through their configured storage backends. HTTP carries commands, tensor references, scalar arguments, metrics, and errors. References identify the store by ID, not by endpoint. The HTTP server does not configure or connect to the tensor stores.
 
 1. The [client](../src/laminar/trainer/client.py) takes a snapshot of the batch references at call time. Its submission thread sends `POST /requests`. The [server](../src/laminar/trainer/server.py) enqueues the request in a FIFO `asyncio.Queue` and returns HTTP 202 with a `request_id`. The client can now submit the next request while a separate thread waits on `GET /results/{request_id}`.
 2. **Only global rank 0 polls for commands.** It calls `POST /internal/next` and broadcasts the command, arguments, and full batch metadata to every worker using [`broadcast_object_list`](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/distributed/distributed_c10d.py#L3925-L3966). This broadcast uses host memory and Gloo. Megatron uses NCCL for model communication.
@@ -140,10 +140,10 @@ Each [worker](../src/laminar/trainer/worker.py) iterates directly over `RequestD
 For `forward`, `forward_backward`, and `train_step`, the worker creates an inner iterator for that request only.
 
 1. **Split by data-parallel rank.** For a batch of `B` rows and `D` data-parallel (DP) ranks, each rank selects a contiguous slice of `B / D` rows from the metadata. `B` must be positive and divisible by `D`.
-2. **Load one micro-batch at a time.** `QueueDataset` slices the local references and calls `to_local()` to read up to `--micro-batch-size` rows per pass. Megatron runs a smaller final micro-batch in a separate schedule call within the same request.
+2. **Read the local shard before starting the model schedule.** The worker calls `to_local()` on its DP shard, reads each referenced block once per field, and splits the resulting tensors into micro-batches of up to `--micro-batch-size` rows. Megatron runs a smaller final micro-batch in a separate schedule call within the same request.
 3. **Combine results.** For `forward` and `forward_backward`, one worker per DP shard writes its log probabilities to storage. Rank 0 concatenates the references in DP rank order to restore the input row order. For `train_step`, workers update the model once and return only metrics and the skip flag.
 
-With pipeline or expert parallelism, workers check all micro-batches, including the tail, and share validation errors over Gloo before any stage starts the schedule. Intermediate GPT stages that use RoPE or YaRN and only consume incoming activations read the tensor shape from the file header and skip loading token and loss data.
+Workers synchronize storage errors over Gloo before entering the model schedule. With pipeline or expert parallelism, they also validate all micro-batches, including the tail, before scheduling. Intermediate GPT stages that use RoPE or YaRN and only consume incoming activations read the tensor shape from reference metadata without loading token or loss data.
 
 ### 2.3 Model loading and gradient normalization
 
@@ -160,7 +160,7 @@ Suppose the recipe collects 128 trajectories and updates the model every 32 traj
 1. The recipe computes advantages from rollout rewards and masks, then builds a batch with `input_ids`, `response_mask`, and `advantages`.
 2. Before the first update, the recipe calls `forward(batch, "cross_entropy")` once on all 128 rows. Megatron runs with [`forward_only=True`](https://github.com/NVIDIA/Megatron-LM/blob/core_v0.19.2/megatron/rl/rl_utils.py#L1449-L1527). The recipe assigns the returned `logprobs` reference to `batch["old_log_probs"]`.
 3. For rollout correction, the recipe reads the scores with `result.loss_fn_outputs.to_local()["logprobs"]` and compares them with the rollout engine's `rollout_log_probs`. It writes the resulting `rollout_is_weights` and updated `response_mask` to storage and attaches both references to the batch. Skip this step if correction is disabled.
-4. The recipe calls `train_step` once per **mini-batch** of 32 rows. Each call uses its slice of the original `old_log_probs` and recomputes current log probabilities with the latest model weights.
+4. The recipe calls `train_step` once per **mini-batch** of 32 rows. Each call uses its slice of the original `old_log_probs` and recomputes current log probabilities with the latest model weights. After the last request using those scores finishes, the recipe releases the original `result.loss_fn_outputs`.
 
 With four DP ranks and `--micro-batch-size 2`, each rank processes eight rows in four **micro-batches**. The four ranks together perform one optimizer step for the 32 rows.
 
@@ -170,7 +170,7 @@ For a schedule that advances once per `global_step`, the recipe passes the same 
 
 Call `save_checkpoint(global_step)` when there are no pending gradients. For example, `trainer.save_checkpoint(4).result().path` returns `<checkpoint-dir>/global_step_4`. The distributed checkpoint contains the model weights, per-rank random number generator states, recipe `global_step`, and count of successful optimizer steps. It also includes optimizer state after the first successful update.
 
-Workers write to a temporary directory alongside the destination. Once all shards have been saved, rank 0 renames it atomically. Saving to an existing `global_step` directory fails. Choose a new step or a new checkpoint directory when rerunning the example.
+Workers write to a temporary directory alongside the destination. Once all shards have been saved, rank 0 renames it atomically. Saving to an existing `global_step` directory fails. Choose a new step or a new checkpoint directory when rerunning the example. For multi-node training, every rank must see the same shared checkpoint directory at the same path. The tensor store does not carry checkpoints.
 
 To resume, pass the returned directory to `--resume-from`. Keep the same worker count and `--tp`, `--pp`, `--cp`, and `--ep` settings. The worker reads the model architecture from `--model-path` and restores the weights from the checkpoint. The recipe saves and restores its own scheduler state and data loading progress at the same `global_step`.
 
@@ -207,13 +207,19 @@ For a separate client or HTTP server environment, run `uv sync --locked --extra 
 python -m laminar.trainer.server --port 8080
 ```
 
-**Terminal 2 — Megatron worker.** Set `MODEL_PATH` to a local HF text model directory supported by Megatron-Bridge. Choose a model that fits on one GPU with its gradients and optimizer state. The default backend is `megatron`.
+**Terminals 2 and 3 — tensor storage.** For this single-container example, run the following command in both the worker and client terminals. Their processes must see the same local path. The HTTP server does not need this variable. Use a fresh `namespace` for each run.
+
+```bash
+export LAMINAR_TENSOR_STORE='{"namespace":"trainer-demo","write_store":"local","stores":{"local":{"backend":"file","root":"/tmp/laminar/tensors"}}}'
+```
+
+**Terminal 2 — Megatron worker.** Set `MODEL_PATH` to a local HF text model directory supported by Megatron-Bridge. Choose a model that fits on one GPU with its gradients and optimizer state. The default backend is `megatron`. The worker CLI initializes tensor storage automatically on each rank.
 
 ```bash
 torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
   --backend megatron \
   --url http://127.0.0.1:8080 --model-path "$MODEL_PATH" \
-  --storage-dir /tmp/laminar/tensors --checkpoint-dir /tmp/laminar/checkpoints \
+  --checkpoint-dir /tmp/laminar/checkpoints \
   --micro-batch-size 1 --lr 1e-6
 ```
 
@@ -223,10 +229,10 @@ torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
 import torch
 from tensordict import TensorDict
 
-from laminar.data import FileStorage, NeoTensorDict
+from laminar.data import NeoTensorDict, initialize_storage
 from laminar.trainer import TrainerClient
 
-storage = FileStorage("/tmp/laminar/tensors")
+initialize_storage()
 data = TensorDict(
     {
         "input_ids": torch.tensor([[1, 2, 3, 4], [1, 5, 6, 7]]),
@@ -235,21 +241,20 @@ data = TensorDict(
     },
     batch_size=[2],
 )
-batch = NeoTensorDict.from_tensordict(data, storage)
-with TrainerClient("http://127.0.0.1:8080", storage) as trainer:
+batch = NeoTensorDict.from_tensordict(data)
+with TrainerClient("http://127.0.0.1:8080") as trainer:
     old = trainer.forward(batch, "cross_entropy").result()
     batch["old_log_probs"] = old.loss_fn_outputs["logprobs"]
     step = trainer.train_step(batch, "gspo", optim_params={"lr": 1e-6}).result()
     print(step.metrics)
     print(trainer.save_checkpoint(1).result().path)
 batch.release()
+old.loss_fn_outputs.release()
 ```
 
-**Storage cleanup.** `FileStorage` writes each field to a file. Slices, concatenated batches, and reassigned fields share the original files. `release()` deletes every file referenced by the object, including files shared with other batches. Wait for all requests that use those files to finish before releasing them.
+**Storage cleanup.** A batch created by `from_tensordict()` owns the blocks it writes, and the client-side `loss_fn_outputs` from a trainer result owns its output blocks. Slicing, concatenating, and assigning an existing reference only borrow the underlying blocks. Call `release()` on each owner after all requests and local readers using those blocks have finished. In the example, `batch.release()` deletes the input blocks it owns, not the `old_log_probs` it borrows. If you call `forward_backward` only to accumulate gradients, call `out.loss_fn_outputs.release()` once the result is available and you no longer need the scores.
 
-In this example, `batch.release()` also deletes the log probabilities because `batch["old_log_probs"]` references them. If you use `forward_backward` only to accumulate gradients, call `out.loss_fn_outputs.release()` on its result once you no longer need the scores.
-
-When replacing a field, keep its previous reference until the last reader finishes, then call `storage.release(old_ref)`. Rank 0 deletes undelivered outputs on explicit rejection. If an acknowledgement is lost, the client may already hold the files. Use a separate `--storage-dir` for each run and remove leftover files only after all readers have stopped.
+Rank 0 releases outputs if the server explicitly rejects the result. If an acknowledgement is lost, the client may already have received the references. Clean up leftover blocks for a run only after all writers and readers have stopped.
 
 ### 3.2 Megatron settings and limits
 
@@ -260,24 +265,57 @@ When replacing a field, keep its previous reference until the last reader finish
 - **Optimizer.** Megatron uses AdamW with `--weight-decay 0.01`, `--adam-beta1 0.9`, `--adam-beta2 0.999` and `--adam-eps 1e-8`. The startup values also apply after restoring optimizer state. `--clip-grad 1.0` clips the global gradient norm. Set it to `0` to disable clipping.
 - **Randomness.** `--seed` defaults to `1234`. Resuming restores each rank's saved random number generator states.
 - **MoE.** The trainer disables router auxiliary losses and z-loss and freezes existing expert biases so padding cannot change them. Router replay and virtual pipeline parallelism are unsupported.
-- **Multiple hosts.** The server binds to `127.0.0.1` by default. On a trusted network, set `--host` to a server interface reachable by the workers and client. Use that server's URL for the worker's `--url` and the `TrainerClient` constructor. Set the same `LAMINAR_TRAINER_TOKEN` on the server, the client, and every worker. Mount the same storage directory for the client and all workers, and share the checkpoint directory across workers.
+- **Multiple hosts.** The server binds to `127.0.0.1` by default. On a trusted network, set `--host` to a server interface reachable by the workers and client. Use that server's URL for the worker's `--url` and the `TrainerClient` constructor. Set the same `LAMINAR_TRAINER_TOKEN` on the server, the client, and every worker. Use the [Kvrocks example](#tensor-storage) to move tensors without a shared filesystem. Share the checkpoint directory across worker ranks separately.
 
 The client and worker routes share a single token. Anyone with that token can access both sets of routes. The server logs a warning if you bind to a non-loopback address without setting the token.
 
-### 3.3 Tests
+<a id="tensor-storage"></a>
+
+### 3.3 Configure tensor storage across Pods
+
+`LAMINAR_TENSOR_STORE` is a JSON object. Use the same job-specific `namespace` and the same `stores` mapping on the client and every worker. Namespaces and store IDs are 1–80 characters long and may contain ASCII letters, digits, underscores, and hyphens. Each process selects its own `write_store`, which must name an entry in `stores`. Writes go to that store; reads and releases follow the store ID in each reference.
+
+Set `backend` to `file` with a `root` path, as in the [single-container example](#run), or to `kvrocks` with a `url`, as below. Use `redis://` for a plain connection or `rediss://` for TLS. Do not include a query string or fragment in the URL.
+
+Optional top-level `chunk_bytes` sets the target chunk size in bytes (1 byte to 64 MiB; default: 4 MiB). Optional top-level `ttl_seconds` is a positive integer. Omit it if any store uses `file`. There is no expiry by default. If you set a TTL, make it longer than the job's hard lifetime so blocks do not expire while a reader can still use them.
+
+`max_materialize_bytes` bounds the tensor payload size of one materialization (default: 512 MiB per process). The worker materializes its local DP shard before scheduling; split oversized requests or set a limit appropriate for the host memory budget. This is not a store-wide disk quota or a bound on total process memory.
+
+Install the `kvrocks` extra in the client and worker environments: add `--extra kvrocks` to the corresponding `uv sync` commands above. The HTTP server does not need it.
+
+For example, run two independent [standalone Apache Kvrocks instances](https://github.com/apache/kvrocks#quick-start) in separate Pods on different nodes. Configure each instance's data directory (`dir`) on its own node-local disk, and give each Pod a distinct, stable address (for example, a Kubernetes Service per instance). Do not put both behind one load-balanced address: a given store ID must always resolve to the same instance.
+
+Set this configuration in the recipe Pod and on the node A worker launcher:
 
 ```bash
-python -m pytest -q tests/test_trainer*_on_cpu.py
+export LAMINAR_TENSOR_STORE='{
+  "namespace": "trainer-job-42",
+  "write_store": "node-a",
+  "stores": {
+    "node-a": {"backend": "kvrocks", "url": "redis://kvrocks-a.training.svc.cluster.local:6666"},
+    "node-b": {"backend": "kvrocks", "url": "redis://kvrocks-b.training.svc.cluster.local:6666"}
+  }
+}'
+```
+
+On the node B worker launcher, use the same JSON with `"write_store": "node-b"`. Substitute your own service addresses; both instances must be reachable from the recipe and all workers on a trusted network. Client input blocks go to `node-a`. A worker on node B writes output blocks to `node-b`, and the client reads each output block from its referenced store. No shared filesystem is needed for tensor traffic. The distributed checkpoint still needs a shared path across worker ranks.
+
+### 3.4 Tests
+
+```bash
+python -m pytest -q tests/test_data_neoproto_on_cpu.py tests/test_trainer*_on_cpu.py
 torchrun --standalone --nproc-per-node=1 -m pytest -q tests/test_trainer_megatron_on_gpu.py
 ```
 
 The CPU tests use a live HTTP server, two Gloo processes and a small PyTorch model to check request ordering, gradient accumulation and failure handling. The single-GPU test compares HF and Megatron log probabilities on a small Llama model and checks checkpoint recovery. Run with `--nproc-per-node=2` to test DP, TP, PP, CP and MoE EP separately. The EP case uses Qwen3 MoE. These tests do not measure peak memory use or throughput.
 
+Keep CPU integration tests enabled by setting `LAMINAR_TEST_KVROCKS_URLS` to a JSON list of two independent test endpoints and installing `--extra kvrocks`. Without this variable, only the Kvrocks variant is skipped.
+
 ## 4. Add a training backend
 
 The [worker](../src/laminar/trainer/worker.py) discovers packages under [`src/laminar/trainer/backends/`](../src/laminar/trainer/backends/). To add veOmni, create `backends/veomni/__init__.py` and expose two functions.
 
-- `add_arguments(parser)` defines the backend's command-line options. The shared worker already handles `--backend`, `--url`, `--storage-dir`, and `--micro-batch-size`.
+- `add_arguments(parser)` defines the backend's command-line options. The shared worker already handles `--backend`, `--url`, and `--micro-batch-size`, and initializes tensor storage from `LAMINAR_TENSOR_STORE`.
 - `build_engine(**kwargs)` receives the backend-specific arguments, initializes the default distributed process group, and returns an object implementing `worker.Engine`.
 
 The shared worker handles HTTP, batching, and result aggregation. The engine can reuse [`prepare_tokens`](../src/laminar/trainer/tokens.py) for token alignment and [`compute_loss`](../src/laminar/trainer/losses.py) for the three losses.

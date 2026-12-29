@@ -27,7 +27,7 @@ Laminar 提供独立的 Trainer Service。Megatron 后端已实现，veOmni 后�
 
 ### 1.2 Batch 字段
 
-`batch` 的类型是 [`NeoTensorDict`](../src/laminar/data/neoproto.py)。它继承自 `NeoProto`，按字段名保存指向存储中张量的引用。要创建包含 `B` 条样本的 batch，先准备一个 `batch_size=[B]`、字段不嵌套的 `TensorDict`，再调用 `NeoTensorDict.from_tensordict(data, storage)`。切片与原 batch 共享存储中的张量。调用 `to_local()` 或 `materialize()` 可将张量读入本地 `TensorDict`。
+`batch` 的类型是 [`NeoTensorDict`](../src/laminar/data/neoproto.py)。它继承自 `NeoProto`，按字段名保存张量引用。客户端启动时，从 `laminar.data` 导入 `initialize_storage` 和 `NeoTensorDict`，并在创建任何引用前调用 `initialize_storage()`（参见[存储配置](#tensor-storage)）。要创建包含 `B` 条样本的 batch，先准备一个 `batch_size=[B]`、字段不嵌套的 `TensorDict`，再调用 `NeoTensorDict.from_tensordict(data)`。调用 `to_local()` 或 `materialize()` 可将引用指向的张量读入本地 `TensorDict`。
 
 每行是一条序列，含填充位置在内的长度为 `S`。`input_ids` 的最后 `R` 列构成回复窗口（`0 < R <= S`）。以下字段适用于 `forward`、`forward_backward` 和 `train_step`。
 
@@ -61,7 +61,7 @@ result = await trainer.forward(batch, loss_fn="cross_entropy")
 batch["old_log_probs"] = result.loss_fn_outputs["logprobs"]
 ```
 
-在所有使用 `old_log_probs` 的请求完成前，必须保留这些引用指向的文件。调用 `result.loss_fn_outputs.release()` 会删除这些文件。
+赋值只是让 `batch` 借用这些张量，不会转移所有权。保留 `result.loss_fn_outputs`，等所有使用 `old_log_probs` 的请求完成后，再调用 `result.loss_fn_outputs.release()`。`batch.release()` 不会删除借用的张量。
 
 以下选项作为关键字参数传给 `forward`、`forward_backward` 或 `train_step`。Trainer 检查所有传入的选项，并忽略当前损失函数用不到的合法选项。数值必须有限。未知参数名、字符串和布尔值都会被拒绝。
 
@@ -123,11 +123,11 @@ flowchart LR
         R -->|"通过 /internal/result 回传结果或错误"| H
     end
     C["Laminar Client"] <-->|"HTTP"| H
-    C <-->|"写入输入张量、读取输出张量"| S[("共享存储")]
+    C <-->|"写入输入张量、读取输出张量"| S[("张量存储")]
     Workers <-->|"读写张量"| S
 ```
 
-客户端和 Worker 通过共享存储交换张量。HTTP 传输指令、存储引用、标量参数、指标和错误信息。
+客户端和 Worker 直接通过各自配置的存储后端读写张量数据。HTTP 传输指令、张量引用、标量参数、指标和错误信息。引用用存储 ID 标识张量所在的存储实例，不包含连接地址。HTTP Server 不需要配置或连接张量存储。
 
 1. [客户端](../src/laminar/trainer/client.py)在调用时复制一份 batch 中的引用，由提交线程发送 `POST /requests`。[服务端](../src/laminar/trainer/server.py)将请求放入先进先出（FIFO）的 `asyncio.Queue`，返回 HTTP 202 和 `request_id`。此时客户端就可以提交下一个请求，另一个线程通过 `GET /results/{request_id}` 等待结果。
 2. **只有全局 rank 0 轮询服务端获取指令。** 它调用 `POST /internal/next`，再用 [`broadcast_object_list`](https://github.com/pytorch/pytorch/blob/v2.13.0/torch/distributed/distributed_c10d.py#L3925-L3966) 将指令、参数和整批数据的元数据广播给所有 Worker。广播使用主机内存和 Gloo。Megatron 的模型训练通信使用 NCCL。
@@ -140,10 +140,10 @@ flowchart LR
 执行 `forward`、`forward_backward` 和 `train_step` 时，Worker 为当前请求单独创建一个内部迭代器。
 
 1. **按数据并行 rank 切分。** 假设 batch 有 `B` 行，数据并行（DP）共有 `D` 个 rank。每个 DP rank 从元数据中选取自己负责的连续 `B / D` 行。`B` 必须是 `D` 的正整数倍。
-2. **每次加载一个 micro-batch。** `QueueDataset` 对本地分片的引用做切片，调用 `to_local()` 读取张量，每次最多读取 `--micro-batch-size` 行。如果最后一个 micro-batch 较小，Megatron 会在同一请求内为它单独调用一次调度函数。
+2. **调度前读取本地分片。** Worker 对自己的 DP 分片调用 `to_local()`，同一字段的存储块只读一次，再把本地张量拆成最多 `--micro-batch-size` 行的 micro-batch。如果最后一个 micro-batch 较小，Megatron 会在同一请求内为它单独调用一次调度函数。
 3. **合并结果。** 对于 `forward` 和 `forward_backward`，每个 DP 分片由一个 Worker 将对数概率写入存储。rank 0 按 DP rank 的顺序拼接引用，恢复输入的行序。对于 `train_step`，所有 Worker 共同执行一次参数更新，只返回指标和是否跳过更新的标志。
 
-开启流水线并行或专家并行后，Worker 会检查所有 micro-batch，包括最后一个较小的 micro-batch。所有阶段在开始调度前通过 Gloo 同步检查结果。对于使用 RoPE 或 YaRN 且只需接收上一阶段激活值的 GPT 中间阶段，Worker 只从文件头读取张量形状，跳过 token 和损失字段的数据加载。
+Worker 在进入模型调度前通过 Gloo 同步存储读取错误。开启流水线并行或专家并行时，也会在进入调度前检查所有 micro-batch，包括较小的最后一批。对于使用 RoPE 或 YaRN 且只需接收上一阶段激活值的 GPT 中间阶段，Worker 从引用的元数据中读取张量形状，不加载 token 或损失字段的数据。
 
 ### 2.3 模型加载与梯度归一化
 
@@ -160,7 +160,7 @@ Trainer 先对各 token 的损失求和，再做反向传播。执行优化器�
 1. recipe 根据 rollout 的奖励和掩码计算优势值，再用 `input_ids`、`response_mask` 和 `advantages` 构建 batch。
 2. 第一次更新前，recipe 对全部 128 行数据调用一次 `forward(batch, "cross_entropy")`。Megatron 以 [`forward_only=True`](https://github.com/NVIDIA/Megatron-LM/blob/core_v0.19.2/megatron/rl/rl_utils.py#L1449-L1527) 执行前向计算。recipe 将返回的 `logprobs` 引用赋给 `batch["old_log_probs"]`。
 3. 启用 rollout correction 时，recipe 用 `result.loss_fn_outputs.to_local()["logprobs"]` 读出对数概率，与 rollout 引擎返回的 `rollout_log_probs` 比较。recipe 将算出的 `rollout_is_weights` 和更新后的 `response_mask` 写入存储，再将两者的引用放入 batch。未启用校正时跳过这一步。
-4. recipe 将 batch 切成每批 32 行的 **mini-batch**，每个 mini-batch 调用一次 `train_step`。每次调用都取用第一次更新前算出的 `old_log_probs` 中对应的行，并用最新的模型权重重算当前的对数概率。
+4. recipe 将 batch 切成每批 32 行的 **mini-batch**，每个 mini-batch 调用一次 `train_step`。每次调用都取用第一次更新前算出的 `old_log_probs` 中对应的行，并用最新的模型权重重算当前的对数概率。最后一个使用这些分数的请求完成后，recipe 释放原始的 `result.loss_fn_outputs`。
 
 如果有四个 DP rank，且设置了 `--micro-batch-size 2`，每个 rank 分四个 **micro-batch** 处理八行数据。四个 rank 共同用这 32 行数据执行一次优化器更新。
 
@@ -170,7 +170,7 @@ Trainer 先对各 token 的损失求和，再做反向传播。执行优化器�
 
 没有待更新的累积梯度时，可以调用 `save_checkpoint(global_step)`。例如，`trainer.save_checkpoint(4).result().path` 返回 `<checkpoint-dir>/global_step_4`。分布式检查点包含模型权重、各 rank 的随机数生成器状态、recipe 的 `global_step` 和优化器成功更新的次数。第一次成功更新后，检查点还会包含优化器状态。
 
-Worker 先将分片写入目标目录旁的临时目录。所有分片保存完成后，rank 0 通过原子重命名发布检查点。如果对应的 `global_step` 目录已经存在，保存会失败。重复运行示例时，请换一个步数或检查点目录。
+Worker 先将分片写入目标目录旁的临时目录。所有分片保存完成后，rank 0 通过原子重命名发布检查点。如果对应的 `global_step` 目录已经存在，保存会失败。重复运行示例时，请换一个步数或检查点目录。多机训练时，所有 rank 必须通过同一路径访问共享的检查点目录。张量存储不承载检查点。
 
 恢复时，将返回的目录传给 `--resume-from`。Worker 数量和 `--tp`、`--pp`、`--cp`、`--ep` 设置必须与保存时一致。Worker 从 `--model-path` 读取模型架构，从检查点恢复权重。recipe 负责按同一个 `global_step` 保存和恢复学习率调度器的状态及数据读取进度。
 
@@ -207,13 +207,19 @@ rank 0 读取 `/internal/next` 的超时时限为 90 秒。如果无法建立连
 python -m laminar.trainer.server --port 8080
 ```
 
-**终端 2 — Megatron Worker。** 将 `MODEL_PATH` 设为 Megatron-Bridge 支持的本地 HF 文本模型目录。选择模型时，确保单卡能容纳模型、梯度和优化器状态。默认后端为 `megatron`。
+**终端 2 和 3 — 张量存储。** 本例在单个容器内运行。分别在 Worker 和客户端的终端中执行以下命令，确保两个进程看到同一个本地目录。HTTP Server 不需要此变量。每次运行请使用新的 `namespace`。
+
+```bash
+export LAMINAR_TENSOR_STORE='{"namespace":"trainer-demo","write_store":"local","stores":{"local":{"backend":"file","root":"/tmp/laminar/tensors"}}}'
+```
+
+**终端 2 — Megatron Worker。** 将 `MODEL_PATH` 设为 Megatron-Bridge 支持的本地 HF 文本模型目录。选择模型时，确保单卡能容纳模型、梯度和优化器状态。默认后端为 `megatron`。Worker 命令行会在每个 rank 上自动初始化张量存储。
 
 ```bash
 torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
   --backend megatron \
   --url http://127.0.0.1:8080 --model-path "$MODEL_PATH" \
-  --storage-dir /tmp/laminar/tensors --checkpoint-dir /tmp/laminar/checkpoints \
+  --checkpoint-dir /tmp/laminar/checkpoints \
   --micro-batch-size 1 --lr 1e-6
 ```
 
@@ -223,10 +229,10 @@ torchrun --standalone --nproc-per-node=1 -m laminar.trainer.worker \
 import torch
 from tensordict import TensorDict
 
-from laminar.data import FileStorage, NeoTensorDict
+from laminar.data import NeoTensorDict, initialize_storage
 from laminar.trainer import TrainerClient
 
-storage = FileStorage("/tmp/laminar/tensors")
+initialize_storage()
 data = TensorDict(
     {
         "input_ids": torch.tensor([[1, 2, 3, 4], [1, 5, 6, 7]]),
@@ -235,21 +241,20 @@ data = TensorDict(
     },
     batch_size=[2],
 )
-batch = NeoTensorDict.from_tensordict(data, storage)
-with TrainerClient("http://127.0.0.1:8080", storage) as trainer:
+batch = NeoTensorDict.from_tensordict(data)
+with TrainerClient("http://127.0.0.1:8080") as trainer:
     old = trainer.forward(batch, "cross_entropy").result()
     batch["old_log_probs"] = old.loss_fn_outputs["logprobs"]
     step = trainer.train_step(batch, "gspo", optim_params={"lr": 1e-6}).result()
     print(step.metrics)
     print(trainer.save_checkpoint(1).result().path)
 batch.release()
+old.loss_fn_outputs.release()
 ```
 
-**清理存储文件。** `FileStorage` 将每个字段写入一个文件。切片、拼接得到的 batch 和通过引用赋值的字段共享原始文件。`release()` 会删除对象引用的所有文件，包括其他 batch 仍在引用的文件。请等所有使用这些文件的请求完成后再释放。
+**清理张量存储。** `from_tensordict()` 创建的 batch 拥有它写入的数据块；客户端收到的 Trainer 结果中，`loss_fn_outputs` 拥有输出数据块。切片、拼接和赋值已有引用都只是借用底层数据块。等所有使用这些数据块的请求和本地读取操作结束后，再对每个所有者调用 `release()`。本例中，`batch.release()` 只删除 batch 拥有的输入数据块，不会删除借用的 `old_log_probs`。如果只用 `forward_backward` 累积梯度，拿到结果后，确认不再需要分数时调用 `out.loss_fn_outputs.release()`。
 
-本例中，`batch["old_log_probs"]` 引用了存放对数概率的文件，因此 `batch.release()` 也会删除这些文件。如果只用 `forward_backward` 累积梯度，拿到结果后就可以调用 `out.loss_fn_outputs.release()` 释放用不到的对数概率。
-
-替换字段时，保留原引用直到所有读取结束，再调用 `storage.release(old_ref)`。服务端明确拒收结果时，rank 0 会清理未送达的输出。如果确认响应丢失，客户端可能已在使用这些文件。建议每次运行使用独立的 `--storage-dir`，所有读取方停止后再清理残留文件。
+如果服务端明确拒收结果，rank 0 会释放输出。如果确认响应丢失，客户端可能已收到这些引用。清理某次运行残留的数据块之前，先确保所有读写方都已停止。
 
 ### 3.2 Megatron 参数与限制
 
@@ -260,24 +265,57 @@ batch.release()
 - **优化器。** Megatron 使用 AdamW，默认参数为 `--weight-decay 0.01`、`--adam-beta1 0.9`、`--adam-beta2 0.999` 和 `--adam-eps 1e-8`。恢复优化器状态后仍使用本次启动指定的值。`--clip-grad 1.0` 按全局梯度范数裁剪，设为 `0` 可关闭裁剪。
 - **随机种子。** `--seed` 默认为 `1234`。恢复检查点时使用各 rank 保存的随机数生成器状态。
 - **MoE。** Trainer 关闭路由器的辅助损失和 z-loss，冻结已有的专家偏置，避免填充 token 改变偏置。暂不支持路由重放和虚拟流水线并行。
-- **多机运行。** 服务端默认监听 `127.0.0.1`。在可信网络中，将 `--host` 设为 Worker 和客户端都能访问的服务端监听地址。将该服务的 URL 传给 Worker 的 `--url` 和 `TrainerClient` 构造函数。在服务端、客户端和所有 Worker 上设置相同的 `LAMINAR_TRAINER_TOKEN`。客户端和所有 Worker 挂载同一个存储目录，所有 Worker 共享检查点目录。
+- **多机运行。** 服务端默认监听 `127.0.0.1`。在可信网络中，将 `--host` 设为 Worker 和客户端都能访问的服务端监听地址。将该服务的 URL 传给 Worker 的 `--url` 和 `TrainerClient` 构造函数。在服务端、客户端和所有 Worker 上设置相同的 `LAMINAR_TRAINER_TOKEN`。可按 [Kvrocks 示例](#tensor-storage)配置张量存储，无需使用共享文件系统传输张量。各 Worker rank 仍需单独共享检查点目录。
 
 客户端和 Worker 的接口共用一个令牌。持有令牌的调用方可以访问两组接口。未设置令牌且监听非回环地址时，服务端会记录警告。
 
-### 3.3 测试
+<a id="tensor-storage"></a>
+
+### 3.3 配置跨 Pod 张量存储
+
+`LAMINAR_TENSOR_STORE` 是一个 JSON 对象。客户端和所有 Worker 使用该任务专属的同一个 `namespace`，并使用相同的 `stores` 映射。命名空间和存储 ID 的长度为 1 至 80 个字符，只能包含 ASCII 字母、数字、下划线和连字符。每个进程自行选择 `write_store`，其值必须是 `stores` 中的一个存储 ID。进程向选定的存储写入数据，读取和释放则按引用中的存储 ID 路由。
+
+使用 `file` 后端时配置 `root` 路径，参见[单容器示例](#run)；使用 `kvrocks` 后端时配置 `url`，参见下例。普通连接使用 `redis://`，TLS 连接使用 `rediss://`。URL 不得包含查询参数或片段。
+
+可选的顶层字段 `chunk_bytes` 指定目标数据块大小，范围为 1 字节至 64 MiB，默认为 4 MiB。可选的顶层字段 `ttl_seconds` 必须为正整数。只要有一个存储使用 `file` 后端，就不要设置该字段。默认不设置过期时间。如果设置 TTL，应使其超过任务的最长允许时长，避免数据块仍在使用时过期。
+
+`max_materialize_bytes` 限制单次 materialize 的张量载荷字节数（每进程默认 512 MiB）。Worker 在调度前 materialize 本地 DP 分片；超限时拆分请求，或按主机内存预算调整配置。这不是整个存储服务的磁盘配额，也不是进程总内存上限。
+
+在客户端和 Worker 环境中安装 `kvrocks` 可选依赖：在上文对应的 `uv sync` 命令中加上 `--extra kvrocks`。HTTP Server 不需要此依赖。
+
+例如，在不同节点上的两个 Pod 中各运行一个独立的 [Apache Kvrocks 实例](https://github.com/apache/kvrocks#quick-start)。将每个实例的数据目录（`dir`）配置在各自的节点本地磁盘上，并为每个 Pod 提供不同的稳定地址（例如每个实例各对应一个 Kubernetes Service）。不要将两个实例放在同一个负载均衡地址后面：同一个存储 ID 必须始终指向同一个实例。
+
+在 recipe Pod 和节点 A 上启动 Worker 的进程中设置：
 
 ```bash
-python -m pytest -q tests/test_trainer*_on_cpu.py
+export LAMINAR_TENSOR_STORE='{
+  "namespace": "trainer-job-42",
+  "write_store": "node-a",
+  "stores": {
+    "node-a": {"backend": "kvrocks", "url": "redis://kvrocks-a.training.svc.cluster.local:6666"},
+    "node-b": {"backend": "kvrocks", "url": "redis://kvrocks-b.training.svc.cluster.local:6666"}
+  }
+}'
+```
+
+在节点 B 上启动 Worker 时，使用相同的 JSON，仅将 `write_store` 改为 `"node-b"`。请替换成实际的服务地址，并确保 recipe 和所有 Worker 都能通过可信网络访问这两个实例。客户端将输入数据块写入 `node-a`；节点 B 上的 Worker 将输出数据块写入 `node-b`；客户端按引用从对应实例读取每个输出数据块。张量传输不需要共享文件系统；分布式检查点仍需要各 Worker rank 共享同一路径。
+
+### 3.4 测试
+
+```bash
+python -m pytest -q tests/test_data_neoproto_on_cpu.py tests/test_trainer*_on_cpu.py
 torchrun --standalone --nproc-per-node=1 -m pytest -q tests/test_trainer_megatron_on_gpu.py
 ```
 
 CPU 测试通过真实的 HTTP Server、两个 Gloo 进程和一个小型 PyTorch 模型验证请求顺序、梯度累积和失败处理。单卡测试用小型 Llama 模型比较 HF 和 Megatron 的对数概率，并检查检查点恢复。设置 `--nproc-per-node=2` 可分别测试 DP、TP、PP、CP 和 MoE EP。EP 用例使用 Qwen3 MoE。这些测试不测量峰值内存占用或吞吐量。
 
+如需运行真实 Kvrocks CPU 集成测试，将 `LAMINAR_TEST_KVROCKS_URLS` 设为两个独立测试节点地址的 JSON 列表，并安装 `--extra kvrocks`。不设置时只跳过 Kvrocks 变体。
+
 ## 4. 接入新的训练后端
 
 [Worker](../src/laminar/trainer/worker.py) 自动发现 [`src/laminar/trainer/backends/`](../src/laminar/trainer/backends/) 下的后端包。接入 veOmni 时，创建 `backends/veomni/__init__.py`，并在其中提供两个函数。
 
-- `add_arguments(parser)` 定义后端专用的命令行参数。公共 Worker 代码已处理 `--backend`、`--url`、`--storage-dir` 和 `--micro-batch-size`。
+- `add_arguments(parser)` 定义后端专用的命令行参数。公共 Worker 代码已处理 `--backend`、`--url` 和 `--micro-batch-size`，并根据 `LAMINAR_TENSOR_STORE` 初始化张量存储。
 - `build_engine(**kwargs)` 接收后端专用参数，初始化默认分布式进程组，返回实现 `worker.Engine` 接口的对象。
 
 公共 Worker 代码负责 HTTP 通信、批次切分和结果汇总。引擎可以复用 [`prepare_tokens`](../src/laminar/trainer/tokens.py) 对齐 token，并用 [`compute_loss`](../src/laminar/trainer/losses.py) 计算这三种损失。

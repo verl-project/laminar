@@ -10,69 +10,82 @@ import pytest
 import torch
 from tensordict import TensorDict
 
-from laminar.data import FileStorage, NeoProto, NeoTensorDict
+from laminar.data import NeoProto, NeoTensorDict, initialize_storage
+from laminar.data._storage import _FileKV
 
 
-def test_transport_is_metadata_only(tmp_path):
-    storage = FileStorage(tmp_path / "mount")
+def test_transport_is_metadata_only(tensor_storage, tmp_path):
     data = torch.arange(4 * 4096).reshape(4, -1)[:, 1::2]
-    batch = NeoTensorDict.from_tensordict(TensorDict({"tokens": data}, [4]), storage)
+    batch = NeoTensorDict.from_tensordict(TensorDict({"tokens": data}, [4]))
     assert isinstance(batch, NeoProto)
     original = data.clone()
     data.zero_()
-
-    # HTTP and torch.distributed.broadcast_object_list both transmit references alone.
-    wire = json.dumps(batch.to_meta())
-    assert len(wire) < 512 and str(storage.root) not in wire
-    message = pickle.dumps(batch)
-    assert len(message) < 512 and bytes(storage.root) not in message
+    wire, message = json.dumps(batch.to_meta()), pickle.dumps(batch)
+    assert len(wire) < 512 and str(tmp_path) not in wire
+    assert len(message) < 512 and bytes(tmp_path) not in message
     for received in (NeoTensorDict.from_meta(json.loads(wire)), pickle.loads(message)):
-        with pytest.raises(ValueError, match="storage"):
-            received.to_local()
-        result = received.materialize(storage)
+        received.release()  # Decoding ordinary metadata does not claim ownership.
+        result = received.materialize()
         assert result.batch_size == torch.Size([4])
         torch.testing.assert_close(result["tokens"], original)
         result["tokens"].zero_()
-        torch.testing.assert_close(received.to_local(storage)["tokens"], original)
-
-
-def test_slice_and_join_forward_results_without_storage_read(tmp_path, monkeypatch):
-    storage = FileStorage(tmp_path)
-    ids = torch.arange(8)
-    probs = torch.randn(8, 16, requires_grad=True)
-    batch = NeoTensorDict.from_tensordict(TensorDict({"ids": ids}, [8]), storage)
-    outputs = [
-        NeoTensorDict.from_tensordict(TensorDict({"logprobs": piece}, [len(piece)]), storage)
-        for piece in probs.split([2, 4, 2])
-    ]
-
-    with monkeypatch.context() as patch:
-        patch.setattr(storage, "get", lambda ref: pytest.fail("Unexpected tensor read"))
-        combined = NeoTensorDict.cat(outputs)
-        batch["old_log_probs"] = combined["logprobs"]
-        mini_batch = batch[1:-1][1:5]
-        assert len(mini_batch) == 4
-        reordered = NeoTensorDict.cat([batch[-3:], batch[:3]])
-        assert "old_log_probs" in reordered
-        assert set(reordered.keys()) == {"ids", "old_log_probs"}
-
-    local = NeoTensorDict.from_meta(mini_batch.to_meta(), storage).to_local()
-    assert not local["old_log_probs"].requires_grad
-    torch.testing.assert_close(local["ids"], ids[2:6])
-    torch.testing.assert_close(local["old_log_probs"], probs[2:6])
-    torch.testing.assert_close(reordered.to_local()["old_log_probs"], probs[[5, 6, 7, 0, 1, 2]])
-    assert batch[6:2].to_local()["old_log_probs"].shape == (0, 16)
-
+        torch.testing.assert_close(received.to_local()["tokens"], original)
     batch.release()
+
+
+def test_slice_and_join_fetch_only_intersecting_blocks(reset_tensor_storage, tmp_path, monkeypatch):
+    initialize_storage(
+        {
+            "namespace": "rows",
+            "write_store": "a",
+            "chunk_bytes": 16,
+            "stores": {name: {"backend": "file", "root": str(tmp_path / name)} for name in ("a", "b")},
+        }
+    )
+    original = torch.arange(8, dtype=torch.int64)
+    td = NeoTensorDict.from_tensordict(TensorDict({"x": original}, [8]))
+    assert len(td["x"].spans) == 4
+    # Simulate another writer by moving a test block and changing its destination.
+    meta = td.to_meta()
+    span = meta["fields"]["x"]["spans"][1]
+    key = span["key"]
+    (tmp_path / "a" / "rows" / key).rename(tmp_path / "b" / "rows" / key)
+    span["store_id"] = "b"
+    decoded = NeoTensorDict.from_meta(meta, take_ownership=True)
+    reads = []
+    read = _FileKV.get
+
+    def observe(store, key):
+        reads.append((store.root.parent.name, key))
+        return read(store, key)
+
+    monkeypatch.setattr(_FileKV, "get", observe)
+    combined = NeoTensorDict.cat([decoded[2:4], decoded[1:3], decoded[2:3]])
+    empty = decoded[6:2]
+    assert combined.field_meta("x") == ((5,), torch.int64)
+    assert empty.to_local()["x"].shape == (0,)
     combined.release()
-    assert not list(tmp_path.iterdir())
+    assert not reads
+    torch.testing.assert_close(combined.to_local()["x"], original[[2, 3, 1, 2, 2]])
+    assert len(reads) == 2 and set(store for store, _ in reads) == {"a", "b"}
+    decoded.release()
+    decoded.release()
+    assert not any(tmp_path.glob("*/rows/*"))
 
 
-def test_invalid_batches_and_refs(tmp_path):
-    storage = FileStorage(tmp_path)
-    empty = NeoTensorDict(3, storage)
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int32, torch.bfloat16, torch.float32, torch.complex64])
+def test_supported_dtypes_and_empty_tensor(tensor_storage, dtype):
+    values = torch.arange(12).reshape(3, 4).to(dtype)
+    for data in (values, values[:0], values[:, :0]):
+        stored = NeoTensorDict.from_tensordict(TensorDict({"x": data}, [len(data)]))
+        torch.testing.assert_close(stored.to_local()["x"], data)
+        stored.release()
+
+
+def test_invalid_batches_and_refs(tensor_storage):
+    empty = NeoTensorDict(3)
     assert empty.to_local().batch_size == torch.Size([3])
-    real = NeoTensorDict.from_tensordict(TensorDict({"ids": torch.arange(2)}, [2]), storage)
+    real = NeoTensorDict.from_tensordict(TensorDict({"ids": torch.arange(2)}, [2]))
     with pytest.raises(ValueError, match="rows"):
         empty["x"] = real["ids"]
     with pytest.raises(TypeError, match="reference"):
@@ -81,39 +94,100 @@ def test_invalid_batches_and_refs(tmp_path):
         real[::2]
     with pytest.raises(ValueError, match="fields"):
         NeoTensorDict.cat([empty, real])
-    with pytest.raises(ValueError, match="roots"):
-        NeoTensorDict.cat([real, NeoTensorDict.from_meta(real.to_meta(), FileStorage(tmp_path / "other"))])
-    with pytest.raises(ValueError, match="metadata"):
-        NeoTensorDict.from_meta({**real.to_meta(), "root": "/tmp"})
+    for patch, error in [
+        ({"version": 99}, "metadata"),
+        ({"namespace": "wrong"}, "namespace"),
+        ({"root": "/tmp"}, "metadata"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            NeoTensorDict.from_meta({**real.to_meta(), **patch})
+    with pytest.raises(ValueError, match="partial"):
+        NeoTensorDict.from_meta(real[:1].to_meta(), take_ownership=True)
     meta = real.to_meta()
-    meta["batch_size"] = 200
-    meta["fields"]["ids"][0]["stop"] = 200
-    with pytest.raises(ValueError, match="exceeds"):
-        NeoTensorDict.from_meta(meta, storage).to_local()
+    meta["fields"]["ids"]["spans"][0]["store_id"] = "unconfigured"
+    with pytest.raises(ValueError, match="Unknown tensor store"):
+        NeoTensorDict.from_meta(meta)
+    real.release()
 
 
 @pytest.mark.parametrize("key", ["../outside", "/tmp/foo", "a" * 33, "g" * 32, 0])
-def test_metadata_cannot_choose_file_paths(key):
+def test_metadata_cannot_choose_file_paths(tensor_storage, key):
     with pytest.raises(ValueError, match="key"):
-        NeoTensorDict.from_meta({"batch_size": 1, "fields": {"x": [{"key": key, "start": 0, "stop": 1}]}})
+        NeoTensorDict.from_meta(
+            {
+                "version": 1,
+                "namespace": "test-job",
+                "batch_size": 1,
+                "fields": {
+                    "x": {
+                        "dtype": "float32",
+                        "shape": [1],
+                        "spans": [
+                            {"store_id": "file", "key": key, "start": 0, "stop": 1, "block_rows": 1},
+                        ],
+                    }
+                },
+            }
+        )
 
 
-def test_symlink_rejected(tmp_path):
-    storage = FileStorage(tmp_path / "store")
-    ref = storage.put(torch.eye(2))
-    path = next(storage.root.iterdir())
+def test_symlink_rejected(tensor_storage, tmp_path):
+    batch = NeoTensorDict.from_tensordict(TensorDict({"x": torch.eye(2)}, [2]))
+    path = next((tmp_path / "test-job").iterdir())
     outside = path.rename(tmp_path / "outside")
     path.symlink_to(outside)
-    with pytest.raises(ValueError, match="Symlink"):
-        storage.get(ref)
+    with pytest.raises(OSError):
+        batch.to_local()
+    batch.release()
     assert outside.is_file()
 
 
-def test_partial_write_cleanup(tmp_path, monkeypatch):
-    def fail_write(*args):
-        raise OSError("Storage full")
+def test_partial_write_cleanup(tensor_storage, tmp_path, monkeypatch):
+    calls = 0
+    put = _FileKV.put
 
-    monkeypatch.setattr(torch, "save", fail_write)
-    with pytest.raises(OSError, match="Storage full"):
-        NeoTensorDict.from_tensordict(TensorDict({"tokens": torch.arange(2)}, [2]), FileStorage(tmp_path))
-    assert not list(tmp_path.iterdir())
+    def fail_write(store, key, data):
+        nonlocal calls
+        calls += 1
+        put(store, key, data)
+        if calls == 2:
+            raise OSError("Ambiguous write failure")
+
+    monkeypatch.setattr(_FileKV, "put", fail_write)
+    with pytest.raises(OSError, match="Ambiguous"):
+        NeoTensorDict.from_tensordict(TensorDict({"x": torch.arange(2), "y": torch.arange(2)}, [2]))
+    assert not list((tmp_path / "test-job").iterdir())
+
+
+def test_initialization_is_explicit_and_immutable(reset_tensor_storage, monkeypatch, tmp_path):
+    monkeypatch.delenv("LAMINAR_TENSOR_STORE", raising=False)
+    with pytest.raises(RuntimeError, match="not initialized"):
+        NeoTensorDict(1)
+    with pytest.raises(RuntimeError, match="LAMINAR_TENSOR_STORE"):
+        initialize_storage()
+    config = {"namespace": "data", "write_store": "a", "stores": {"a": {"backend": "file", "root": str(tmp_path)}}}
+    initialize_storage(config)
+    initialize_storage(config)
+    with pytest.raises(RuntimeError, match="different configuration"):
+        initialize_storage({**config, "namespace": "other"})
+
+
+def test_strided_singleton_chunk(tensor_storage):
+    data = torch.arange(4)[::2][1:]
+    assert data.stride() == (2,)
+    batch = NeoTensorDict.from_tensordict(TensorDict({"x": data}, [1]))
+    torch.testing.assert_close(batch.to_local()["x"], data)
+    batch.release()
+
+
+def test_materialization_limit_before_payload_io(tensor_storage, monkeypatch):
+    batch = NeoTensorDict.from_tensordict(TensorDict({"x": torch.arange(4)}, [4]))
+    from dataclasses import replace
+
+    from laminar.data import _storage
+
+    monkeypatch.setattr(_storage, "_runtime", replace(_storage.runtime(), max_materialize_bytes=16))
+    monkeypatch.setattr(_FileKV, "get", lambda *_: pytest.fail("materialization can be rejected from metadata"))
+    with pytest.raises(ValueError, match="exceeds max_materialize_bytes"):
+        batch.to_local()
+    batch.release()

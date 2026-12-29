@@ -14,7 +14,7 @@ from typing import Literal
 
 import httpx
 
-from laminar.data import FileStorage, NeoTensorDict
+from laminar.data import NeoTensorDict
 
 from .api import (
     ForwardBackwardOutput,
@@ -60,9 +60,9 @@ class _Checkpoint:
     type: Literal["save_weights"] | None = "save_weights"
 
 
-def _decode(op: str, data: dict, storage: FileStorage):
+def _decode(op: str, data: dict):
     if op in ("forward", "forward_backward"):
-        data["loss_fn_outputs"] = NeoTensorDict.from_meta(data["loss_fn_outputs"], storage)
+        data["loss_fn_outputs"] = NeoTensorDict.from_meta(data["loss_fn_outputs"], take_ownership=True)
         return _ForwardResult(**data)
     return {
         "optim_step": _OptimResult,
@@ -84,8 +84,7 @@ def http_client(url: str, *, timeout: float) -> httpx.Client:
 class TrainerClient:
     """One submitting client per session. Use as a context manager to drain pending requests."""
 
-    def __init__(self, url: str, storage: FileStorage, *, timeout: float = 3600):
-        self.storage = storage
+    def __init__(self, url: str, *, timeout: float = 3600):
         self._http = http_client(url, timeout=timeout)
         # Each 15 s heartbeat resets the read timeout while the worker is busy.
         self._result_timeout = httpx.Timeout(timeout, read=60)
@@ -152,7 +151,7 @@ class TrainerClient:
             result = response.raise_for_status().json()
             if result.get("error"):
                 raise TrainerError(result["error"])
-            future.set_result(_decode(op, result["output"], self.storage))
+            future.set_result(_decode(op, result["output"]))
         except Exception as error:
             self._failed.set()
             self._receive_failure = str(error)

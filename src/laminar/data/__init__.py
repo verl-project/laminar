@@ -3,6 +3,7 @@
 
 """Shared data types and storage for reference-backed tensors."""
 
-from .neoproto import FileStorage, NeoProto, NeoTensorDict, TensorRef
+from ._storage import initialize_storage
+from .neoproto import NeoProto, NeoTensorDict, TensorRef
 
-__all__ = ["FileStorage", "NeoProto", "NeoTensorDict", "TensorRef"]
+__all__ = ["NeoProto", "NeoTensorDict", "TensorRef", "initialize_storage"]

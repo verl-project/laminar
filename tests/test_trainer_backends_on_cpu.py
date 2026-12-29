@@ -13,14 +13,14 @@ from laminar.trainer import backends, worker
 
 
 @pytest.fixture
-def launch(tmp_path, monkeypatch):
+def launch(tensor_storage, monkeypatch):
     runner = Mock()
     monkeypatch.setattr(worker, "run_worker", runner)
     monkeypatch.setattr(worker.dist, "new_group", Mock())
     monkeypatch.setattr(worker.dist, "is_initialized", lambda: False)
 
     def start(*args):
-        worker.main(["--url", "http://localhost:8080", "--storage-dir", str(tmp_path), *args])
+        worker.main(["--url", "http://localhost:8080", *args])
         return runner.call_args.args[1]
 
     return start

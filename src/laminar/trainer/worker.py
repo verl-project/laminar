@@ -21,9 +21,8 @@ import httpx
 import torch
 import torch.distributed as dist
 from tensordict import TensorDict
-from torch.utils.data import IterableDataset
 
-from laminar.data import FileStorage, NeoTensorDict
+from laminar.data import NeoTensorDict, initialize_storage
 
 from . import backends
 from .client import http_client
@@ -92,18 +91,6 @@ class RequestDataset:
             yield message[0]
 
 
-class QueueDataset(IterableDataset):
-    """Materialize only this DP shard, one micro-batch at a time."""
-
-    def __init__(self, batch: NeoTensorDict, micro_batch_size: int):
-        self.batch = batch
-        self.size = micro_batch_size
-
-    def __iter__(self):
-        for start in range(0, len(self.batch), self.size):
-            yield self.batch[start : start + self.size].to_local()
-
-
 @contextmanager
 def _check_computation(group):
     """Propagate a local input or computation error before any rank starts an update."""
@@ -124,11 +111,10 @@ def _check_computation(group):
 
 
 class WorkerSession:
-    def __init__(self, engine: Engine, storage: FileStorage, micro_batch_size: int):
+    def __init__(self, engine: Engine, micro_batch_size: int):
         if micro_batch_size < 1:
             raise ValueError("micro_batch_size must be positive")
         self.engine = engine
-        self.storage = storage
         self.micro_batch_size = micro_batch_size
         self._has_pending_gradients = False
 
@@ -140,32 +126,21 @@ class WorkerSession:
         return metrics
 
     def _batches(self, local: NeoTensorDict, loss_fn: str, group) -> Iterator[TensorDict]:
-        dataset = QueueDataset(local, self.micro_batch_size)
         pp = getattr(self.engine, "pipeline_parallel_size", 1)
         ep = getattr(self.engine, "expert_parallel_size", 1)
-        if pp == ep == 1:
-            return iter(dataset)
-
-        # Check even the tail before a peer can block in pipeline P2P
-        # or an expert all-to-all. Keep the mmap views until execution.
+        # Complete remote IO before any rank enters model collectives. Read each
+        # referenced block once per field, then split the local tensor views.
         with _check_computation(group):
             if getattr(self.engine, "shape_only", False):
-                # Intermediate stages only need the width from one mmap header.
-                row = self.storage.get(local["input_ids"].slice(0, 1))
-                ids = row.new_empty((len(local), row.size(1)), device="meta")
-                shapes = TensorDict({"input_ids": ids}, [len(local)])
-                return iter(shapes.split(self.micro_batch_size))
+                shape, dtype = local.field_meta("input_ids")
+                ids = torch.empty(shape, dtype=dtype, device="meta")
+                return iter(TensorDict({"input_ids": ids}, [len(local)]).split(self.micro_batch_size))
 
-            checked = []
-            shape = None
-            for part in dataset:
-                validate_batch(part, loss_fn)
-                current = (part["input_ids"].size(1), part["response_mask"].size(1))
-                if shape is not None and shape != current:
-                    raise ValueError("Inconsistent sequence or response width within a shard")
-                shape = current
-                checked.append(part)
-            return iter(checked)
+            parts = local.to_local().split(self.micro_batch_size)
+            if pp != 1 or ep != 1:
+                for part in parts:
+                    validate_batch(part, loss_fn)
+            return iter(parts)
 
     def execute(self, request: dict, group) -> dict:
         op = request["op"]
@@ -183,13 +158,17 @@ class WorkerSession:
         if op not in ("forward", "forward_backward", "train_step"):
             raise ValueError(f"Unsupported operation: {op}")
 
-        validate_options(request["loss_fn"], request["kwargs"])
-        batch = NeoTensorDict.from_meta(request["batch"], self.storage)
-        size, remainder = divmod(len(batch), self.engine.dp_size)
-        if remainder or not size:
-            raise ValueError(f"Batch size {len(batch)} must be positive and divisible by DP size {self.engine.dp_size}")
-        start = self.engine.dp_rank * size
-        batches = self._batches(batch[start : start + size], request["loss_fn"], group)
+        with _check_computation(group):
+            validate_options(request["loss_fn"], request["kwargs"])
+            batch = NeoTensorDict.from_meta(request["batch"])
+            size, remainder = divmod(len(batch), self.engine.dp_size)
+            if remainder or not size:
+                raise ValueError(
+                    f"Batch size {len(batch)} must be positive and divisible by DP size {self.engine.dp_size}"
+                )
+            start = self.engine.dp_rank * size
+            local = batch[start : start + size]
+        batches = self._batches(local, request["loss_fn"], group)
         if op == "train_step":
             self.engine.zero_grad()
             self._has_pending_gradients = False
@@ -227,7 +206,7 @@ class WorkerSession:
             result = TensorDict({"logprobs": torch.cat(outputs)}, batch_size=[size])
             reply = {
                 "loss_fn_output_type": request["loss_fn"],
-                "loss_fn_outputs": NeoTensorDict.from_tensordict(result, self.storage).to_meta(),
+                "loss_fn_outputs": NeoTensorDict.from_tensordict(result).to_meta(),
             }
         if totals:
             reply.update(dp_rank=self.engine.dp_rank, sums=dict(totals))
@@ -249,17 +228,17 @@ class WorkerSession:
         metrics.update({name: value / max(count, 1) for name, value in sums.items()})
         metrics["tokens"] = count
         if op != "train_step":
-            parts = [NeoTensorDict.from_meta(r["loss_fn_outputs"], self.storage) for r in shards]
+            parts = [NeoTensorDict.from_meta(r["loss_fn_outputs"]) for r in shards]
             result["loss_fn_outputs"] = NeoTensorDict.cat(parts).to_meta()
         return result
 
 
-def _release_outputs(replies, storage):
+def _release_outputs(replies):
     for reply in replies:
         if "loss_fn_outputs" in reply:
             try:
-                NeoTensorDict.from_meta(reply["loss_fn_outputs"], storage).release()
-            except OSError:
+                NeoTensorDict.from_meta(reply["loss_fn_outputs"], take_ownership=True).release()
+            except (OSError, ValueError, TypeError, RuntimeError):
                 logging.exception("Failed to remove partial trainer output")
 
 
@@ -275,7 +254,6 @@ def _finish(http, session, request, replies):
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
     if error:
-        _release_outputs(replies, session.storage)
         result["error"] = error
     try:
         http.post("/internal/result", json=result).raise_for_status()
@@ -283,8 +261,11 @@ def _finish(http, session, request, replies):
         # Only a connection failure or explicit rejection proves the client
         # cannot have received these references. A lost response is ambiguous.
         if not error and (not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code in (401, 409, 422)):
-            _release_outputs(replies, session.storage)
+            _release_outputs(replies)
         raise
+    finally:
+        if error:
+            _release_outputs(replies)
     return error
 
 
@@ -321,18 +302,17 @@ def main(argv: list[str] | None = None):
 
     parser = argparse.ArgumentParser(description=__doc__, parents=[selector], allow_abbrev=False)
     parser.add_argument("--url", required=True)
-    parser.add_argument("--storage-dir", required=True)
     parser.add_argument("--micro-batch-size", type=int, default=1)
     backend.add_arguments(parser)
     args = vars(parser.parse_args(argv))
     args.pop("backend")
     url = args.pop("url")
-    storage = FileStorage(args.pop("storage_dir"))
+    initialize_storage()
     micro_batch_size = args.pop("micro_batch_size")
     try:
         engine = backend.build_engine(**args)
         control_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=args.get("distributed_timeout", 1800)))
-        run_worker(url, WorkerSession(engine, storage, micro_batch_size), control_group)
+        run_worker(url, WorkerSession(engine, micro_batch_size), control_group)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

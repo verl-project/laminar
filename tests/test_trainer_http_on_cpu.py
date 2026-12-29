@@ -17,7 +17,8 @@ import torch
 import uvicorn
 from tensordict import TensorDict
 
-from laminar.data import FileStorage, NeoTensorDict
+from laminar.data import NeoTensorDict
+from laminar.data._storage import _FileKV
 from laminar.trainer import TrainerClient, TrainerError, server
 from laminar.trainer.client import http_client
 from laminar.trainer.server import create_app
@@ -53,19 +54,18 @@ def serve_trainer(poll_seconds=0.2, **kwargs):
 
 
 @pytest.mark.asyncio
-async def test_ordered_submission_and_reference_roundtrip(tmp_path, monkeypatch):
-    store = FileStorage(tmp_path)
+async def test_ordered_submission_and_reference_roundtrip(tensor_storage, monkeypatch):
     data = TensorDict(
         {"input_ids": torch.arange(4).view(2, 2), "response_mask": torch.ones(2, 1), "advantages": torch.ones(2, 1)},
         [2],
     )
-    batch = NeoTensorDict.from_tensordict(data, store)
-    outputs = NeoTensorDict.from_tensordict(TensorDict({"logprobs": torch.zeros(2, 1)}, [2]), store)
-    monkeypatch.setattr(FileStorage, "get", lambda *_: pytest.fail("HTTP transport materialized a tensor"))
+    batch = NeoTensorDict.from_tensordict(data)
+    outputs = NeoTensorDict.from_tensordict(TensorDict({"logprobs": torch.zeros(2, 1)}, [2]))
+    monkeypatch.setattr(_FileKV, "get", lambda *_: pytest.fail("HTTP transport materialized a tensor"))
     with (
         serve_trainer(poll_seconds=2) as url,
         http_client(url, timeout=5) as worker,
-        TrainerClient(url, store, timeout=5) as client,
+        TrainerClient(url, timeout=5) as client,
     ):
         before = batch.to_meta()
         forward = client.forward(batch, "cross_entropy")
@@ -104,7 +104,7 @@ async def test_ordered_submission_and_reference_roundtrip(tmp_path, monkeypatch)
 def test_idle_then_single_active_command_and_fail_stop(tmp_path):
     with serve_trainer() as url, http_client(url, timeout=5) as worker:
         assert worker.post("/internal/next").raise_for_status().json() is None
-        with TrainerClient(url, FileStorage(tmp_path), timeout=5) as client:
+        with TrainerClient(url, timeout=5) as client:
             current = client.optim_step()
             cmd = worker.post("/internal/next").raise_for_status().json()
             assert cmd["op"] == "optim_step"
@@ -155,14 +155,13 @@ def test_warn_about_unprotected_remote_endpoints(monkeypatch, caplog):
     assert not caplog.records
 
 
-def test_pre_enqueue_errors_fail_only_the_invalid_request(tmp_path):
-    storage = FileStorage(tmp_path)
+def test_pre_enqueue_errors_fail_only_the_invalid_request(tensor_storage):
     data = TensorDict({"input_ids": torch.tensor([[1, 2]]), "response_mask": torch.ones(1, 1)}, [1])
-    batch = NeoTensorDict.from_tensordict(data, storage)
+    batch = NeoTensorDict.from_tensordict(data)
     with (
         serve_trainer(poll_seconds=2, worker_timeout=5) as url,
         http_client(url, timeout=5) as worker,
-        TrainerClient(url, storage, timeout=5) as client,
+        TrainerClient(url, timeout=5) as client,
     ):
         for op in ("forward", "forward_backward", "train_step"):
             for partial in ({"batch": batch.to_meta()}, {"loss_fn": "cross_entropy"}):
@@ -206,7 +205,7 @@ def test_result_wait_can_outlast_client_http_timeout(tmp_path, monkeypatch):
     with (
         serve_trainer(poll_seconds=2, worker_timeout=5) as url,
         http_client(url, timeout=5) as worker,
-        TrainerClient(url, FileStorage(tmp_path), timeout=0.5) as client,
+        TrainerClient(url, timeout=0.5) as client,
     ):
         # Scale the 60 s idle deadline down to exercise heartbeats in a short test.
         client._result_timeout = httpx.Timeout(0.5)
@@ -238,7 +237,7 @@ def test_lost_result_connection_fails_queued_receives_without_more_gets(tmp_path
 
     http = httpx.Client(base_url="http://testserver", transport=httpx.MockTransport(handle))
     monkeypatch.setattr("laminar.trainer.client.http_client", lambda *args, **kwargs: http)
-    with TrainerClient("http://testserver", FileStorage(tmp_path)) as client:
+    with TrainerClient("http://testserver") as client:
         first = client.optim_step()
         second = client.save_checkpoint(3)
         with pytest.raises(httpx.ReadTimeout, match="heartbeat"):
@@ -258,7 +257,7 @@ async def test_async_wait_timeout_followed_by_worker_error(tmp_path):
         with (
             serve_trainer(poll_seconds=2, worker_timeout=5) as url,
             http_client(url, timeout=5) as worker,
-            TrainerClient(url, FileStorage(tmp_path), timeout=5) as client,
+            TrainerClient(url, timeout=5) as client,
         ):
             future = client.optim_step()
             cmd = worker.post("/internal/next").raise_for_status().json()
@@ -280,7 +279,7 @@ def test_missing_worker_expires_entire_queue_without_replay(tmp_path):
     with (
         serve_trainer(worker_timeout=0.5) as url,
         http_client(url, timeout=5) as worker,
-        TrainerClient(url, FileStorage(tmp_path), timeout=5) as client,
+        TrainerClient(url, timeout=5) as client,
     ):
         current = client.optim_step()
         queued = client.save_checkpoint(3)

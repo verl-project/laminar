@@ -24,6 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 swe = ["swebench==4.1.0"]
 trainer = ["fastapi>=0.115", "pydantic>=2", "uvicorn"]
+kvrocks = ["redis>=6,<9"]
 ucx = ["ucxx-cu13==0.51.1"]
 vllm = [
     "verl[vllm]",

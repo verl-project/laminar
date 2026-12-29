@@ -3,6 +3,8 @@
 
 """Run two real Gloo training processes behind the HTTP service, with a tiny torch policy."""
 
+import json
+import os
 import sys
 import time
 from collections import Counter
@@ -17,7 +19,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from tensordict import TensorDict
 
-from laminar.data import FileStorage, NeoTensorDict
+from laminar.data import NeoTensorDict, initialize_storage
+from laminar.data._storage import runtime
 from laminar.trainer import TrainerClient, TrainerError
 from laminar.trainer.backends.megatron.engine import _cp_logprobs
 from laminar.trainer.losses import compute_loss
@@ -54,12 +57,11 @@ def test_poll_retries_only_before_dispatch(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [409, 422, httpx.ConnectError("offline"), httpx.ReadError("lost response")])
-def test_failed_result_cleans_up_only_definitely_undelivered_outputs(tmp_path, failure):
-    store = FileStorage(tmp_path)
+def test_failed_result_cleans_up_only_definitely_undelivered_outputs(tensor_storage, tmp_path, failure):
     scores = TensorDict({"logprobs": torch.ones(1, 2)}, [1])
-    result = NeoTensorDict.from_tensordict(scores, store)
+    result = NeoTensorDict.from_tensordict(scores)
     replies = [{"dp_rank": 0, "sums": {"tokens": 2, "loss": 1.0}, "loss_fn_outputs": result.to_meta()}]
-    session = WorkerSession(Mock(dp_size=1), store, 1)
+    session = WorkerSession(Mock(dp_size=1), 1)
 
     def fail(request):
         if isinstance(failure, Exception):
@@ -72,26 +74,26 @@ def test_failed_result_cleans_up_only_definitely_undelivered_outputs(tmp_path, f
     if isinstance(failure, httpx.ReadError):
         torch.testing.assert_close(result.to_local()["logprobs"], scores["logprobs"])
         result.release()
-    assert not list(tmp_path.glob("*.pt"))
+    assert not list((tmp_path / "test-job").iterdir())
 
 
-def test_train_step_rejects_invalid_lr_before_reset_or_schedule(tmp_path):
-    session = WorkerSession(Mock(), FileStorage(tmp_path), 1)
+def test_train_step_rejects_invalid_lr_before_reset_or_schedule():
+    session = WorkerSession(Mock(), 1)
     with pytest.raises(ValueError, match="lr"):
         session.execute({"op": "train_step", "optim_params": {"lr": -1}}, None)
     session.engine.zero_grad.assert_not_called()
     session.engine.run.assert_not_called()
 
 
-def _check_distributed_preflight(rank, group, store):
+def _check_distributed_preflight(rank, group):
     # Simulate one intermediate stage and the loss stage. Only the latter
     # reads the invalid mask in the tail. Neither may enter the schedule.
     engine = Mock(dp_size=1, dp_rank=0, pipeline_parallel_size=3, expert_parallel_size=1, shape_only=rank == 0)
-    session = WorkerSession(engine, store, 2)
+    session = WorkerSession(engine, 2)
     mask = torch.ones(3, 2)
     mask[2, 1] = torch.nan
     data = TensorDict({"input_ids": torch.ones(3, 5, dtype=torch.long), "response_mask": mask}, [3])
-    batch = NeoTensorDict.from_tensordict(data, store)
+    batch = NeoTensorDict.from_tensordict(data)
     request = {
         "op": "train_step",
         "optim_params": None,
@@ -105,7 +107,7 @@ def _check_distributed_preflight(rank, group, store):
     engine.zero_grad.assert_not_called()
     batch.release()
     mask[2, 1] = 1
-    batch = NeoTensorDict.from_tensordict(data, store)
+    batch = NeoTensorDict.from_tensordict(data)
     parts = list(session._batches(batch, "cross_entropy", group))
     assert [tuple(part["input_ids"].shape) for part in parts] == [(2, 5), (1, 5)]
     if rank == 0:
@@ -117,16 +119,35 @@ def _check_distributed_preflight(rank, group, store):
     # EP ranks own different rows. A malformed tail on one DP shard must
     # prevent its peer from entering the first expert all-to-all.
     engine = Mock(dp_size=2, dp_rank=rank, pipeline_parallel_size=1, expert_parallel_size=2, shape_only=False)
-    session = WorkerSession(engine, store, 2)
+    session = WorkerSession(engine, 2)
     data = torch.cat([data, data])
     data["response_mask"][5, 1] = 2
-    batch = NeoTensorDict.from_tensordict(data, store)
+    batch = NeoTensorDict.from_tensordict(data)
     request["batch"] = batch.to_meta()
     with pytest.raises(RuntimeError, match="Rank 1: ValueError: response_mask"):
         session.execute(request, group)
     engine.run.assert_not_called()
     engine.zero_grad.assert_not_called()
     batch.release()
+
+
+def _check_missing_block_before_schedule(rank, group):
+    message = [None]
+    if rank == 0:
+        batch = NeoTensorDict.from_tensordict(TensorDict({"input_ids": torch.arange(16).reshape(4, 4)}, [4]))
+        message[0] = batch.to_meta()
+        last = batch["input_ids"].spans[-1]
+        runtime().store(last.store_id).delete_many([last.key])
+    dist.broadcast_object_list(message, src=0, group=group)
+    engine = Mock(dp_size=2, dp_rank=rank, pipeline_parallel_size=1, expert_parallel_size=1, shape_only=False)
+    session = WorkerSession(engine, 1)
+    request = {"op": "train_step", "optim_params": None, "loss_fn": "cross_entropy", "kwargs": {}, "batch": message[0]}
+    with pytest.raises(RuntimeError, match="Rank 1: FileNotFoundError"):
+        session.execute(request, group)
+    engine.run.assert_not_called()
+    engine.zero_grad.assert_not_called()
+    if rank == 0:
+        batch.release()
 
 
 class _CPUTrainingEngine:
@@ -176,14 +197,16 @@ class _CPUTrainingEngine:
         return str(file)
 
 
-def _worker(rank, url, root):
+def _worker(rank, url, root, config):
+    initialize_storage({**config, "write_store": ("a", "b")[rank]})
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=(root / "init").as_uri(), world_size=2, rank=rank, timeout=timedelta(seconds=15)
     )
     try:
         group = dist.new_group(backend="gloo", timeout=timedelta(seconds=15))
-        _check_distributed_preflight(rank, group, FileStorage(root))
+        _check_distributed_preflight(rank, group)
+        _check_missing_block_before_schedule(rank, group)
         # Check the same mirrored sequence layout used by Megatron CP.
         full = torch.arange(16, dtype=torch.float32).view(2, 8)
         indices = ([0, 1, 6, 7], [2, 3, 4, 5])[rank]
@@ -192,7 +215,7 @@ def _worker(rank, url, root):
         torch.testing.assert_close(joined, full)
         joined.square().sum().backward()
         torch.testing.assert_close(local.grad, 2 * local)
-        session = WorkerSession(_CPUTrainingEngine(root), FileStorage(root), micro_batch_size=2)
+        session = WorkerSession(_CPUTrainingEngine(root), micro_batch_size=2)
         with pytest.raises(ValueError, match="No accumulated gradients"):
             session.execute({"op": "optim_step", "optim_params": None}, group)
         (root / f"ready-{rank}").touch()
@@ -203,26 +226,37 @@ def _worker(rank, url, root):
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo unavailable")
-def test_distributed_training_service(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["file", "kvrocks"])
+def test_distributed_training_service(tmp_path, monkeypatch, reset_tensor_storage, backend):
     if sys.platform == "darwin":
         monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0")
-    store = FileStorage(tmp_path)
+    urls = os.getenv("LAMINAR_TEST_KVROCKS_URLS")
+    if backend == "kvrocks" and not urls:
+        pytest.skip("Set LAMINAR_TEST_KVROCKS_URLS to two independent Kvrocks endpoints")
+    stores = (
+        {name: {"backend": "kvrocks", "url": url} for name, url in zip(("a", "b"), json.loads(urls), strict=True)}
+        if backend == "kvrocks"
+        else {name: {"backend": "file", "root": str(tmp_path / name)} for name in ("a", "b")}
+    )
+    config = {"namespace": f"test-{tmp_path.name}", "stores": stores, "write_store": "a", "chunk_bytes": 48}
+    initialize_storage(config)
     x = (torch.arange(36, dtype=torch.float32).reshape(12, 3) - 9) / 9
     # Each rank handles six rows across two requests. Token counts vary by rank and request.
     mask = torch.ones_like(x)
     mask[:5, 1:] = 0
     data = TensorDict({"x": x, "response_mask": mask, "advantages": x - 0.1}, batch_size=[12])
-    batch = NeoTensorDict.from_tensordict(data, store)
+    batch = NeoTensorDict.from_tensordict(data)
     with serve_trainer(poll_seconds=0.05) as url:
-        context = mp.spawn(_worker, args=(url, tmp_path), nprocs=2, join=False)
+        context = mp.spawn(_worker, args=(url, tmp_path, config), nprocs=2, join=False)
         try:
             deadline = time.monotonic() + 45
             while not all((tmp_path / f"ready-{i}").exists() for i in range(2)):
                 if time.monotonic() >= deadline or context.join(timeout=0.05):
                     pytest.fail("Workers failed to start")
             time.sleep(0.2)  # Several empty polls before the first command.
-            with TrainerClient(url, store, timeout=15) as client:
+            with TrainerClient(url, timeout=15) as client:
                 result = client.forward(batch, "cross_entropy").result(timeout=15)
+                assert {span.store_id for span in result.loss_fn_outputs["logprobs"].spans} == {"a", "b"}
                 expected = torch.nn.functional.logsigmoid(0.5 * x)
                 torch.testing.assert_close(result.loss_fn_outputs.to_local()["logprobs"], expected)
                 assert result.metrics["tokens"] == mask.sum().item()
@@ -263,10 +297,12 @@ def test_distributed_training_service(tmp_path, monkeypatch):
                 for future in [a, b, check, discard]:
                     future.result().loss_fn_outputs.release()
                 batch.release()
+                torch.testing.assert_close(result.loss_fn_outputs.to_local()["logprobs"], expected)
+                result.loss_fn_outputs.release()
                 after.loss_fn_outputs.release()
                 # Only rank 1 sees the invalid first sample. Rank 0 must abort before SGD's reductions.
                 x[0, 0] = torch.nan
-                broken = NeoTensorDict.from_tensordict(data, store)
+                broken = NeoTensorDict.from_tensordict(data)
                 with pytest.raises(TrainerError, match="Rank 1: ValueError: Invalid local input"):
                     client.train_step(broken, "cross_entropy").result(timeout=10)
                 broken.release()
