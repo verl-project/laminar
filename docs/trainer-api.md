@@ -61,7 +61,7 @@ result = await trainer.forward(batch, loss_fn="cross_entropy")
 batch["old_log_probs"] = result.loss_fn_outputs["logprobs"]
 ```
 
-Assigning the reference borrows the stored tensors; it does not transfer ownership to `batch`. Keep `result.loss_fn_outputs` until every request using `old_log_probs` has finished, then call `result.loss_fn_outputs.release()`. Calling `batch.release()` does not delete the borrowed tensors.
+Assigning the reference shares the stored tensors; it does not copy them. Wait for every request using `old_log_probs` before calling `delete_data()` on `batch` or `result.loss_fn_outputs`: both reference the same blocks.
 
 Pass these options to `forward`, `forward_backward`, or `train_step` as keyword arguments. The trainer validates every supplied option and ignores valid options that do not apply to the selected loss. Numeric values must be finite. Unknown names, strings and booleans are rejected.
 
@@ -160,7 +160,7 @@ Suppose the recipe collects 128 trajectories and updates the model every 32 traj
 1. The recipe computes advantages from rollout rewards and masks, then builds a batch with `input_ids`, `response_mask`, and `advantages`.
 2. Before the first update, the recipe calls `forward(batch, "cross_entropy")` once on all 128 rows. Megatron runs with [`forward_only=True`](https://github.com/NVIDIA/Megatron-LM/blob/core_v0.19.2/megatron/rl/rl_utils.py#L1449-L1527). The recipe assigns the returned `logprobs` reference to `batch["old_log_probs"]`.
 3. For rollout correction, the recipe reads the scores with `result.loss_fn_outputs.to_local()["logprobs"]` and compares them with the rollout engine's `rollout_log_probs`. It writes the resulting `rollout_is_weights` and updated `response_mask` to storage and attaches both references to the batch. Skip this step if correction is disabled.
-4. The recipe calls `train_step` once per **mini-batch** of 32 rows. Each call uses its slice of the original `old_log_probs` and recomputes current log probabilities with the latest model weights. After the last request using those scores finishes, the recipe releases the original `result.loss_fn_outputs`.
+4. The recipe calls `train_step` once per **mini-batch** of 32 rows. Each call uses its slice of the original `old_log_probs` and recomputes current log probabilities with the latest model weights. After the last request using those scores finishes, the training loop calls `result.loss_fn_outputs.delete_data()`.
 
 With four DP ranks and `--micro-batch-size 2`, each rank processes eight rows in four **micro-batches**. The four ranks together perform one optimizer step for the 32 rows.
 
@@ -248,13 +248,12 @@ with TrainerClient("http://127.0.0.1:8080") as trainer:
     step = trainer.train_step(batch, "gspo", optim_params={"lr": 1e-6}).result()
     print(step.metrics)
     print(trainer.save_checkpoint(1).result().path)
-batch.release()
-old.loss_fn_outputs.release()
+batch.delete_data()  # Includes the referenced old_log_probs blocks.
 ```
 
-**Storage cleanup.** A batch created by `from_tensordict()` owns the blocks it writes, and the client-side `loss_fn_outputs` from a trainer result owns its output blocks. Slicing, concatenating, and assigning an existing reference only borrow the underlying blocks. Call `release()` on each owner after all requests and local readers using those blocks have finished. In the example, `batch.release()` deletes the input blocks it owns, not the `old_log_probs` it borrows. If you call `forward_backward` only to accumulate gradients, call `out.loss_fn_outputs.release()` once the result is available and you no longer need the scores.
+**Storage cleanup.** The training loop explicitly calls `delete_data()` after the last request and local reader using the data have finished. The operation deletes every complete KV block referenced by the batch, including assigned fields and blocks referenced by only part of a slice. It invalidates other references to those blocks. Slicing, concatenating, and loading metadata do not copy or delete data. Workers do not delete inputs after individual requests. In the example, `batch.delete_data()` also deletes the `old_log_probs` blocks. If you call `forward_backward` only to accumulate gradients, delete `out.loss_fn_outputs` with `delete_data()` once you no longer need the scores.
 
-Rank 0 releases outputs if the server explicitly rejects the result. If an acknowledgement is lost, the client may already have received the references. Clean up leftover blocks for a run only after all writers and readers have stopped.
+Rank 0 deletes undelivered outputs if the server explicitly rejects the result. If an acknowledgement is lost, the client may already have received the references. Clean up leftover blocks for a run only after all writers and readers have stopped.
 
 ### 3.2 Megatron settings and limits
 
@@ -273,7 +272,7 @@ The client and worker routes share a single token. Anyone with that token can ac
 
 ### 3.3 Configure tensor storage across Pods
 
-`LAMINAR_TENSOR_STORE` is a JSON object. Use the same job-specific `namespace` and the same `stores` mapping on the client and every worker. Namespaces and store IDs are 1–80 characters long and may contain ASCII letters, digits, underscores, and hyphens. Each process selects its own `write_store`, which must name an entry in `stores`. Writes go to that store; reads and releases follow the store ID in each reference.
+`LAMINAR_TENSOR_STORE` is a JSON object. Use the same job-specific `namespace` and the same `stores` mapping on the client and every worker. Namespaces and store IDs are 1–80 characters long and may contain ASCII letters, digits, underscores, and hyphens. Each process selects its own `write_store`, which must name an entry in `stores`. Writes go to that store; reads and deletes follow the store ID in each reference.
 
 Set `backend` to `file` with a `root` path, as in the [single-container example](#run), or to `kvrocks` with a `url`, as below. Use `redis://` for a plain connection or `rediss://` for TLS. Do not include a query string or fragment in the URL.
 

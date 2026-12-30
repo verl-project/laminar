@@ -61,7 +61,7 @@ result = await trainer.forward(batch, loss_fn="cross_entropy")
 batch["old_log_probs"] = result.loss_fn_outputs["logprobs"]
 ```
 
-赋值只是让 `batch` 借用这些张量，不会转移所有权。保留 `result.loss_fn_outputs`，等所有使用 `old_log_probs` 的请求完成后，再调用 `result.loss_fn_outputs.release()`。`batch.release()` 不会删除借用的张量。
+赋值只共享已有张量，不会复制数据。等所有使用 `old_log_probs` 的请求完成后，再对 `batch` 或 `result.loss_fn_outputs` 调用 `delete_data()`：两者引用同一组块。
 
 以下选项作为关键字参数传给 `forward`、`forward_backward` 或 `train_step`。Trainer 检查所有传入的选项，并忽略当前损失函数用不到的合法选项。数值必须有限。未知参数名、字符串和布尔值都会被拒绝。
 
@@ -160,7 +160,7 @@ Trainer 先对各 token 的损失求和，再做反向传播。执行优化器�
 1. recipe 根据 rollout 的奖励和掩码计算优势值，再用 `input_ids`、`response_mask` 和 `advantages` 构建 batch。
 2. 第一次更新前，recipe 对全部 128 行数据调用一次 `forward(batch, "cross_entropy")`。Megatron 以 [`forward_only=True`](https://github.com/NVIDIA/Megatron-LM/blob/core_v0.19.2/megatron/rl/rl_utils.py#L1449-L1527) 执行前向计算。recipe 将返回的 `logprobs` 引用赋给 `batch["old_log_probs"]`。
 3. 启用 rollout correction 时，recipe 用 `result.loss_fn_outputs.to_local()["logprobs"]` 读出对数概率，与 rollout 引擎返回的 `rollout_log_probs` 比较。recipe 将算出的 `rollout_is_weights` 和更新后的 `response_mask` 写入存储，再将两者的引用放入 batch。未启用校正时跳过这一步。
-4. recipe 将 batch 切成每批 32 行的 **mini-batch**，每个 mini-batch 调用一次 `train_step`。每次调用都取用第一次更新前算出的 `old_log_probs` 中对应的行，并用最新的模型权重重算当前的对数概率。最后一个使用这些分数的请求完成后，recipe 释放原始的 `result.loss_fn_outputs`。
+4. recipe 将 batch 切成每批 32 行的 **mini-batch**，每个 mini-batch 调用一次 `train_step`。每次调用都取用第一次更新前算出的 `old_log_probs` 中对应的行，并用最新的模型权重重算当前的对数概率。最后一个使用这些分数的请求完成后，训练循环调用 `result.loss_fn_outputs.delete_data()`。
 
 如果有四个 DP rank，且设置了 `--micro-batch-size 2`，每个 rank 分四个 **micro-batch** 处理八行数据。四个 rank 共同用这 32 行数据执行一次优化器更新。
 
@@ -248,13 +248,12 @@ with TrainerClient("http://127.0.0.1:8080") as trainer:
     step = trainer.train_step(batch, "gspo", optim_params={"lr": 1e-6}).result()
     print(step.metrics)
     print(trainer.save_checkpoint(1).result().path)
-batch.release()
-old.loss_fn_outputs.release()
+batch.delete_data()  # 也删除它引用的 old_log_probs 数据块。
 ```
 
-**清理张量存储。** `from_tensordict()` 创建的 batch 拥有它写入的数据块；客户端收到的 Trainer 结果中，`loss_fn_outputs` 拥有输出数据块。切片、拼接和赋值已有引用都只是借用底层数据块。等所有使用这些数据块的请求和本地读取操作结束后，再对每个所有者调用 `release()`。本例中，`batch.release()` 只删除 batch 拥有的输入数据块，不会删除借用的 `old_log_probs`。如果只用 `forward_backward` 累积梯度，拿到结果后，确认不再需要分数时调用 `out.loss_fn_outputs.release()`。
+**清理张量存储。** 训练循环在最后一个使用数据的请求和本地读取结束后，显式调用 `delete_data()`。该操作删除当前批次引用的整个 KV 块，包括赋值进来的字段，以及切片只覆盖一部分的块；其他指向这些块的引用会失效。切片、拼接和反序列化只共享块引用，不会复制或删除数据。Worker 不会在每个请求结束时删除输入。本例中，`batch.delete_data()` 也会删除 `old_log_probs` 数据块。如果只用 `forward_backward` 累积梯度，确认不再需要分数后，可以调用 `out.loss_fn_outputs.delete_data()`。
 
-如果服务端明确拒收结果，rank 0 会释放输出。如果确认响应丢失，客户端可能已收到这些引用。清理某次运行残留的数据块之前，先确保所有读写方都已停止。
+如果服务端明确拒收结果，rank 0 会删除未交付的输出。如果确认响应丢失，客户端可能已收到这些引用。清理某次运行残留的数据块之前，先确保所有读写方都已停止。
 
 ### 3.2 Megatron 参数与限制
 
@@ -273,7 +272,7 @@ old.loss_fn_outputs.release()
 
 ### 3.3 配置跨 Pod 张量存储
 
-`LAMINAR_TENSOR_STORE` 是一个 JSON 对象。客户端和所有 Worker 使用该任务专属的同一个 `namespace`，并使用相同的 `stores` 映射。命名空间和存储 ID 的长度为 1 至 80 个字符，只能包含 ASCII 字母、数字、下划线和连字符。每个进程自行选择 `write_store`，其值必须是 `stores` 中的一个存储 ID。进程向选定的存储写入数据，读取和释放则按引用中的存储 ID 路由。
+`LAMINAR_TENSOR_STORE` 是一个 JSON 对象。客户端和所有 Worker 使用该任务专属的同一个 `namespace`，并使用相同的 `stores` 映射。命名空间和存储 ID 的长度为 1 至 80 个字符，只能包含 ASCII 字母、数字、下划线和连字符。每个进程自行选择 `write_store`，其值必须是 `stores` 中的一个存储 ID。进程向选定的存储写入数据，读取和删除则按引用中的存储 ID 路由。
 
 使用 `file` 后端时配置 `root` 路径，参见[单容器示例](#run)；使用 `kvrocks` 后端时配置 `url`，参见下例。普通连接使用 `redis://`，TLS 连接使用 `rediss://`。URL 不得包含查询参数或片段。
 

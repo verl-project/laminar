@@ -62,7 +62,7 @@ class _Checkpoint:
 
 def _decode(op: str, data: dict):
     if op in ("forward", "forward_backward"):
-        data["loss_fn_outputs"] = NeoTensorDict.from_meta(data["loss_fn_outputs"], take_ownership=True)
+        data["loss_fn_outputs"] = NeoTensorDict.from_meta(data["loss_fn_outputs"])
         return _ForwardResult(**data)
     return {
         "optim_step": _OptimResult,

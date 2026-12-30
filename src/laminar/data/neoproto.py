@@ -116,7 +116,6 @@ def _delete_blocks(namespace: str, blocks: set[tuple[str, str]]) -> None:
         for chunk in batched(keys, 1024):
             try:
                 stores.store(store_id).delete_many(list(chunk))
-                blocks.difference_update((store_id, key) for key in chunk)
             except OSError as exc:
                 if first_error is None:
                     first_error = exc
@@ -145,8 +144,12 @@ class NeoProto(ABC):
     def materialize(self):
         return self.to_local()
 
+    @abstractmethod
+    def delete_data(self) -> None:
+        """Delete backing data explicitly, after all consumers have finished."""
+
     @staticmethod
-    def _write_tensor(tensor: torch.Tensor, owned: set[tuple[str, str]]) -> TensorRef:
+    def _write_tensor(tensor: torch.Tensor, written: set[tuple[str, str]]) -> TensorRef:
         if (
             not isinstance(tensor, torch.Tensor)
             or tensor.is_nested
@@ -175,11 +178,11 @@ class NeoProto(ABC):
             key = uuid4().hex
             block = (ctx.write_store, key)
             # Track even a timed-out write: the store may already have committed it.
-            owned.add(block)
+            written.add(block)
             try:
                 store.put(key, payload)
             except FileExistsError:
-                owned.remove(block)
+                written.remove(block)
                 raise
             spans.append(_Span(ctx.write_store, key, len(part), 0, len(part)))
         return TensorRef(ctx.namespace, dtype, shape, tuple(spans))
@@ -216,7 +219,7 @@ class NeoProto(ABC):
 
 
 class NeoTensorDict(NeoProto):
-    """Flat fields of tensor references. Slices, joins and assignments borrow blocks."""
+    """Flat tensor references. Slices, joins and assignments share backing blocks."""
 
     def __init__(self, batch_size: int):
         if type(batch_size) is not int or batch_size < 0:
@@ -224,19 +227,19 @@ class NeoTensorDict(NeoProto):
         self.batch_size = batch_size
         self._namespace = runtime().namespace
         self._fields: dict[str, TensorRef] = {}
-        self._owned: set[tuple[str, str]] = set()
 
     @classmethod
     def from_tensordict(cls, batch: TensorDict) -> NeoTensorDict:
         if len(batch.batch_size) != 1:
             raise ValueError("Expected one batch dimension")
         result = cls(len(batch))
+        written: set[tuple[str, str]] = set()
         try:
             for name, value in batch.items():
-                result[name] = cls._write_tensor(value, result._owned)
+                result[name] = cls._write_tensor(value, written)
         except BaseException:
             try:
-                result.release()
+                _delete_blocks(result._namespace, written)
             except OSError:
                 logging.exception("Failed to clean up incomplete NeoProto write")
             raise
@@ -317,8 +320,8 @@ class NeoTensorDict(NeoProto):
         }
 
     @classmethod
-    def from_meta(cls, meta: dict, *, take_ownership: bool = False) -> NeoTensorDict:
-        """Rebuild borrowed references, or accept an explicit owner handoff."""
+    def from_meta(cls, meta: dict) -> NeoTensorDict:
+        """Rebuild tensor references without reading or changing storage."""
         if (
             not isinstance(meta, dict)
             or meta.keys() != {"version", "namespace", "batch_size", "fields"}
@@ -345,12 +348,6 @@ class NeoTensorDict(NeoProto):
                     raise ValueError("Invalid tensor span metadata")
                 spans.append(_Span(**span))
             result[name] = TensorRef(namespace, field["dtype"], tuple(field["shape"]), tuple(spans))
-        if take_ownership:
-            # Only complete blocks are produced by Trainer results. A view is not a handoff.
-            refs = [span for ref in result._fields.values() for span in ref.spans]
-            if any(span.start != 0 or span.stop != span.block_rows for span in refs):
-                raise ValueError("Cannot take ownership of a partial tensor block")
-            result._owned = {(span.store_id, span.key) for span in refs}
         return result
 
     def to_local(self) -> TensorDict:
@@ -362,6 +359,11 @@ class NeoTensorDict(NeoProto):
             {key: self._read_tensor(ref) for key, ref in self._fields.items()}, batch_size=[self.batch_size]
         )
 
-    def release(self) -> None:
-        """Delete blocks owned by this batch after its last consumer; do not delete borrowed blocks."""
-        _delete_blocks(self._namespace, self._owned)
+    def delete_data(self) -> None:
+        """Delete the complete KV blocks referenced by this batch, even for a slice.
+
+        Other references to those blocks become unreadable. Call only after the
+        last consumer has finished; a distinct TensorDict object is not a copy.
+        """
+        blocks = {(span.store_id, span.key) for ref in self._fields.values() for span in ref.spans}
+        _delete_blocks(self._namespace, blocks)

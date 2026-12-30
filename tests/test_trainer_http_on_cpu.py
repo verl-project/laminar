@@ -187,7 +187,7 @@ def test_pre_enqueue_errors_fail_only_the_invalid_request(tensor_storage):
         result = {"request_id": cmd["request_id"], "output": {"path": "step-3"}}
         worker.post("/internal/result", json=result).raise_for_status()
         assert valid.result(timeout=5).path == "step-3"
-    batch.release()
+    batch.delete_data()
 
 
 def test_checkpoint_requires_nonnegative_integer_before_enqueue():

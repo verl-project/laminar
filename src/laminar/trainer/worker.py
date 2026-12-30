@@ -233,11 +233,11 @@ class WorkerSession:
         return result
 
 
-def _release_outputs(replies):
+def _delete_outputs(replies):
     for reply in replies:
         if "loss_fn_outputs" in reply:
             try:
-                NeoTensorDict.from_meta(reply["loss_fn_outputs"], take_ownership=True).release()
+                NeoTensorDict.from_meta(reply["loss_fn_outputs"]).delete_data()
             except (OSError, ValueError, TypeError, RuntimeError):
                 logging.exception("Failed to remove partial trainer output")
 
@@ -261,11 +261,11 @@ def _finish(http, session, request, replies):
         # Only a connection failure or explicit rejection proves the client
         # cannot have received these references. A lost response is ambiguous.
         if not error and (not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code in (401, 409, 422)):
-            _release_outputs(replies)
+            _delete_outputs(replies)
         raise
     finally:
         if error:
-            _release_outputs(replies)
+            _delete_outputs(replies)
     return error
 
 

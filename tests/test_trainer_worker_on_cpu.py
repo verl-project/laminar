@@ -73,7 +73,7 @@ def test_failed_result_cleans_up_only_definitely_undelivered_outputs(tensor_stor
             _finish(http, session, {"op": "forward", "request_id": "r"}, replies)
     if isinstance(failure, httpx.ReadError):
         torch.testing.assert_close(result.to_local()["logprobs"], scores["logprobs"])
-        result.release()
+        result.delete_data()
     assert not list((tmp_path / "test-job").iterdir())
 
 
@@ -105,7 +105,7 @@ def _check_distributed_preflight(rank, group):
         session.execute(request, group)
     engine.run.assert_not_called()
     engine.zero_grad.assert_not_called()
-    batch.release()
+    batch.delete_data()
     mask[2, 1] = 1
     batch = NeoTensorDict.from_tensordict(data)
     parts = list(session._batches(batch, "cross_entropy", group))
@@ -114,7 +114,7 @@ def _check_distributed_preflight(rank, group):
         assert all(part["input_ids"].is_meta and "response_mask" not in part for part in parts)
     else:
         assert all(not part["input_ids"].is_meta and "response_mask" in part for part in parts)
-    batch.release()
+    batch.delete_data()
 
     # EP ranks own different rows. A malformed tail on one DP shard must
     # prevent its peer from entering the first expert all-to-all.
@@ -128,7 +128,7 @@ def _check_distributed_preflight(rank, group):
         session.execute(request, group)
     engine.run.assert_not_called()
     engine.zero_grad.assert_not_called()
-    batch.release()
+    batch.delete_data()
 
 
 def _check_missing_block_before_schedule(rank, group):
@@ -147,7 +147,7 @@ def _check_missing_block_before_schedule(rank, group):
     engine.run.assert_not_called()
     engine.zero_grad.assert_not_called()
     if rank == 0:
-        batch.release()
+        batch.delete_data()
 
 
 class _CPUTrainingEngine:
@@ -295,17 +295,18 @@ def test_distributed_training_service(tmp_path, monkeypatch, reset_tensor_storag
                 torch.testing.assert_close(after.loss_fn_outputs.to_local()["logprobs"], expected_after)
 
                 for future in [a, b, check, discard]:
-                    future.result().loss_fn_outputs.release()
-                batch.release()
+                    future.result().loss_fn_outputs.delete_data()
                 torch.testing.assert_close(result.loss_fn_outputs.to_local()["logprobs"], expected)
-                result.loss_fn_outputs.release()
-                after.loss_fn_outputs.release()
+                batch.delete_data()
+                with pytest.raises(FileNotFoundError):
+                    result.loss_fn_outputs.to_local()
+                after.loss_fn_outputs.delete_data()
                 # Only rank 1 sees the invalid first sample. Rank 0 must abort before SGD's reductions.
                 x[0, 0] = torch.nan
                 broken = NeoTensorDict.from_tensordict(data)
                 with pytest.raises(TrainerError, match="Rank 1: ValueError: Invalid local input"):
                     client.train_step(broken, "cross_entropy").result(timeout=10)
-                broken.release()
+                broken.delete_data()
             deadline = time.monotonic() + 15
             while not context.join(timeout=1):
                 assert time.monotonic() < deadline

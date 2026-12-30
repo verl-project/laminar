@@ -24,13 +24,14 @@ def test_transport_is_metadata_only(tensor_storage, tmp_path):
     assert len(wire) < 512 and str(tmp_path) not in wire
     assert len(message) < 512 and bytes(tmp_path) not in message
     for received in (NeoTensorDict.from_meta(json.loads(wire)), pickle.loads(message)):
-        received.release()  # Decoding ordinary metadata does not claim ownership.
         result = received.materialize()
         assert result.batch_size == torch.Size([4])
         torch.testing.assert_close(result["tokens"], original)
         result["tokens"].zero_()
         torch.testing.assert_close(received.to_local()["tokens"], original)
-    batch.release()
+    received.delete_data()
+    with pytest.raises(FileNotFoundError):
+        batch.to_local()
 
 
 def test_slice_and_join_fetch_only_intersecting_blocks(reset_tensor_storage, tmp_path, monkeypatch):
@@ -51,7 +52,7 @@ def test_slice_and_join_fetch_only_intersecting_blocks(reset_tensor_storage, tmp
     key = span["key"]
     (tmp_path / "a" / "rows" / key).rename(tmp_path / "b" / "rows" / key)
     span["store_id"] = "b"
-    decoded = NeoTensorDict.from_meta(meta, take_ownership=True)
+    decoded = NeoTensorDict.from_meta(meta)
     reads = []
     read = _FileKV.get
 
@@ -64,12 +65,15 @@ def test_slice_and_join_fetch_only_intersecting_blocks(reset_tensor_storage, tmp
     empty = decoded[6:2]
     assert combined.field_meta("x") == ((5,), torch.int64)
     assert empty.to_local()["x"].shape == (0,)
-    combined.release()
     assert not reads
     torch.testing.assert_close(combined.to_local()["x"], original[[2, 3, 1, 2, 2]])
     assert len(reads) == 2 and set(store for store, _ in reads) == {"a", "b"}
-    decoded.release()
-    decoded.release()
+    combined.delete_data()
+    assert sum(1 for _ in tmp_path.glob("*/rows/*")) == 2
+    with pytest.raises(FileNotFoundError):
+        decoded.to_local()
+    decoded.delete_data()
+    decoded.delete_data()
     assert not any(tmp_path.glob("*/rows/*"))
 
 
@@ -79,7 +83,7 @@ def test_supported_dtypes_and_empty_tensor(tensor_storage, dtype):
     for data in (values, values[:0], values[:, :0]):
         stored = NeoTensorDict.from_tensordict(TensorDict({"x": data}, [len(data)]))
         torch.testing.assert_close(stored.to_local()["x"], data)
-        stored.release()
+        stored.delete_data()
 
 
 def test_invalid_batches_and_refs(tensor_storage):
@@ -101,13 +105,11 @@ def test_invalid_batches_and_refs(tensor_storage):
     ]:
         with pytest.raises(ValueError, match=error):
             NeoTensorDict.from_meta({**real.to_meta(), **patch})
-    with pytest.raises(ValueError, match="partial"):
-        NeoTensorDict.from_meta(real[:1].to_meta(), take_ownership=True)
     meta = real.to_meta()
     meta["fields"]["ids"]["spans"][0]["store_id"] = "unconfigured"
     with pytest.raises(ValueError, match="Unknown tensor store"):
         NeoTensorDict.from_meta(meta)
-    real.release()
+    real.delete_data()
 
 
 @pytest.mark.parametrize("key", ["../outside", "/tmp/foo", "a" * 33, "g" * 32, 0])
@@ -138,7 +140,7 @@ def test_symlink_rejected(tensor_storage, tmp_path):
     path.symlink_to(outside)
     with pytest.raises(OSError):
         batch.to_local()
-    batch.release()
+    batch.delete_data()
     assert outside.is_file()
 
 
@@ -177,7 +179,7 @@ def test_strided_singleton_chunk(tensor_storage):
     assert data.stride() == (2,)
     batch = NeoTensorDict.from_tensordict(TensorDict({"x": data}, [1]))
     torch.testing.assert_close(batch.to_local()["x"], data)
-    batch.release()
+    batch.delete_data()
 
 
 def test_materialization_limit_before_payload_io(tensor_storage, monkeypatch):
@@ -190,4 +192,4 @@ def test_materialization_limit_before_payload_io(tensor_storage, monkeypatch):
     monkeypatch.setattr(_FileKV, "get", lambda *_: pytest.fail("materialization can be rejected from metadata"))
     with pytest.raises(ValueError, match="exceeds max_materialize_bytes"):
         batch.to_local()
-    batch.release()
+    batch.delete_data()
