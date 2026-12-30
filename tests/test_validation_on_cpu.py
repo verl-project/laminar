@@ -1445,7 +1445,7 @@ def test_agent_error_in_earlier_batch_preserves_all_records_and_next_checkpoint(
         if first_uid is None:
             first_uid = tu.get(prompts, "uid")[0]
             queue.extra_fields[first_uid + "_0_1"]["runner_reward_info"]["reward_context"]["agent_error"] = (
-                "Seed stateful shell tmux server lost"
+                "Stateful shell tmux server lost"
             )
 
     runtime.agent_loop_manager.generate_sequences_and_wait = fail_first_session
@@ -1474,7 +1474,7 @@ def test_agent_error_in_earlier_batch_preserves_all_records_and_next_checkpoint(
     assert first["mean_session_reward"] == 101.5 and second["mean_session_reward"] == 201.5
     assert first["prompts"][0]["uid"] == first_uid
     assert first["prompts"][0]["sessions"][0]["runner_reward_info"]["reward_context"]["agent_error"] == (
-        "Seed stateful shell tmux server lost"
+        "Stateful shell tmux server lost"
     )
     assert "agent_error" not in first and "failed_stage" not in first
     assert [prompt["dataset_index"] for prompt in first["prompts"]] == [0, 1]
@@ -1511,7 +1511,7 @@ def test_multi_batch_task_failures_advance_by_prompts_and_preserve_next_checkpoi
                 queue.tags[failed_uid]["status"] = "failure"
             else:
                 queue.extra_fields[failed_uid + "_0_1"]["runner_reward_info"]["reward_context"]["agent_error"] = (
-                    "Seed stateful shell tmux server lost"
+                    "Stateful shell tmux server lost"
                 )
 
     runtime.agent_loop_manager.generate_sequences_and_wait = fail_first_batch
@@ -1560,7 +1560,7 @@ def test_multi_batch_task_failures_advance_by_prompts_and_preserve_next_checkpoi
         assert len(first["prompts"][1]["sessions"]) == 1
     else:
         assert first["prompts"][0]["sessions"][0]["runner_reward_info"]["reward_context"]["agent_error"] == (
-            "Seed stateful shell tmux server lost"
+            "Stateful shell tmux server lost"
         )
     assert any(event[0] == "reload" and event[1] == 2 for event in events)
     assert queue.tags == queue.rewards == queue.extra_fields == {}
