@@ -11,7 +11,10 @@ supported-markers = [
 ]
 
 [manifest]
-constraints = [{ name = "numpy", specifier = "<2.5" }]
+constraints = [
+    { name = "flash-attn", specifier = "==2.8.3+cute.split.d51a4a1", index = "https://verl-project.github.io/verl-wheelhouse/cu130/torch2.13/simple/" },
+    { name = "numpy", specifier = "<2.5" },
+]
 overrides = [
     { name = "flash-attn-4", marker = "platform_machine == 'flash-attn-4-excluded'" },
     { name = "kernels", specifier = ">=0.14.1,<0.15" },
@@ -939,15 +942,15 @@ wheels = [
 
 [[package]]
 name = "flash-attn"
-version = "2.8.3"
+version = "2.8.3+cute.split.d51a4a1"
 source = { registry = "https://verl-project.github.io/verl-wheelhouse/cu130/torch2.13/simple/" }
 dependencies = [
     { name = "einops" },
     { name = "torch" },
 ]
 wheels = [
-    { url = "https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3-cp312-cp312-linux_aarch64.whl" },
-    { url = "https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3-cp312-cp312-linux_x86_64.whl" },
+    { url = "https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3%2Bcute.split.d51a4a1-cp312-cp312-linux_aarch64.whl" },
+    { url = "https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3%2Bcute.split.d51a4a1-cp312-cp312-linux_x86_64.whl" },
 ]
 
 [[package]]
@@ -1475,6 +1478,7 @@ name = "laminar"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "hydra-core" },
     { name = "omegaconf" },
     { name = "orjson" },
@@ -1533,6 +1537,9 @@ fsdp = [
     { name = "verl", extra = ["fsdp"] },
     { name = "wandb" },
 ]
+kvrocks = [
+    { name = "redis" },
+]
 megatron = [
     { name = "accelerate" },
     { name = "apex" },
@@ -1564,6 +1571,7 @@ megatron = [
     { name = "peft" },
     { name = "pyarrow" },
     { name = "pybind11" },
+    { name = "pydantic" },
     { name = "pylatexenc" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1588,6 +1596,11 @@ megatron = [
 ]
 swe = [
     { name = "swebench" },
+]
+trainer = [
+    { name = "fastapi" },
+    { name = "pydantic" },
+    { name = "uvicorn" },
 ]
 ucx = [
     { name = "ucxx-cu13" },
@@ -1658,15 +1671,18 @@ requires-dist = [
     { name = "einops", marker = "extra == 'vllm'" },
     { name = "fastapi", marker = "extra == 'fsdp'" },
     { name = "fastapi", marker = "extra == 'megatron'" },
+    { name = "fastapi", marker = "extra == 'trainer'", specifier = ">=0.115" },
     { name = "fastapi", marker = "extra == 'vllm'" },
     { name = "flash-attn", marker = "extra == 'fsdp'", specifier = "==2.8.3", index = "https://verl-project.github.io/verl-wheelhouse/cu130/torch2.13/simple/" },
     { name = "flash-attn", marker = "extra == 'megatron'", specifier = "==2.8.3", index = "https://verl-project.github.io/verl-wheelhouse/cu130/torch2.13/simple/" },
     { name = "flash-linear-attention", marker = "extra == 'fsdp'", specifier = "==0.5.2" },
     { name = "flash-linear-attention", marker = "extra == 'megatron'", specifier = "==0.5.2" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "hydra-core" },
     { name = "hydra-core", marker = "extra == 'fsdp'" },
     { name = "hydra-core", marker = "extra == 'megatron'" },
     { name = "hydra-core", marker = "extra == 'vllm'" },
+    { name = "laminar", extras = ["trainer"], marker = "extra == 'megatron'" },
     { name = "liger-kernel", marker = "extra == 'fsdp'", specifier = "==0.8.4" },
     { name = "liger-kernel", marker = "extra == 'megatron'", specifier = "==0.8.4" },
     { name = "mathruler", marker = "extra == 'fsdp'" },
@@ -1706,6 +1722,7 @@ requires-dist = [
     { name = "pybind11", marker = "extra == 'fsdp'" },
     { name = "pybind11", marker = "extra == 'megatron'" },
     { name = "pybind11", marker = "extra == 'vllm'" },
+    { name = "pydantic", marker = "extra == 'trainer'", specifier = ">=2" },
     { name = "pylatexenc", marker = "extra == 'fsdp'" },
     { name = "pylatexenc", marker = "extra == 'megatron'" },
     { name = "pylatexenc", marker = "extra == 'vllm'" },
@@ -1729,6 +1746,7 @@ requires-dist = [
     { name = "ray", extras = ["default"], marker = "extra == 'fsdp'", specifier = ">=2.41.0" },
     { name = "ray", extras = ["default"], marker = "extra == 'megatron'", specifier = ">=2.41.0" },
     { name = "ray", extras = ["default"], marker = "extra == 'vllm'", specifier = ">=2.41.0" },
+    { name = "redis", marker = "extra == 'kvrocks'", specifier = ">=6,<9" },
     { name = "ruff", marker = "extra == 'dev'" },
     { name = "swebench", marker = "extra == 'swe'", specifier = "==4.1.0" },
     { name = "tensorboard", marker = "extra == 'fsdp'" },
@@ -1767,6 +1785,7 @@ requires-dist = [
     { name = "uni-agent", git = "https://github.com/tongyx361/uni-agent.git?rev=9f4935f4286e0263d1f974c1efefd1c6128c4e7a" },
     { name = "uvicorn", marker = "extra == 'fsdp'" },
     { name = "uvicorn", marker = "extra == 'megatron'" },
+    { name = "uvicorn", marker = "extra == 'trainer'" },
     { name = "uvicorn", marker = "extra == 'vllm'" },
     { name = "verl", git = "https://github.com/tongyx361/verl-laminar-hooks.git?rev=4a8cf3c6fa99960caf22c582ce6412124995565a" },
     { name = "verl", extras = ["fsdp"], marker = "extra == 'fsdp'", git = "https://github.com/tongyx361/verl-laminar-hooks.git?rev=4a8cf3c6fa99960caf22c582ce6412124995565a" },
@@ -1777,7 +1796,7 @@ requires-dist = [
     { name = "wandb", marker = "extra == 'megatron'" },
     { name = "wandb", marker = "extra == 'vllm'" },
 ]
-provides-extras = ["swe", "ucx", "vllm", "fsdp", "megatron", "dev"]
+provides-extras = ["swe", "trainer", "kvrocks", "ucx", "vllm", "fsdp", "megatron", "dev"]
 
 [[package]]
 name = "lark"
@@ -3599,6 +3618,15 @@ default = [
     { name = "requests" },
     { name = "smart-open" },
     { name = "virtualenv" },
+]
+
+[[package]]
+name = "redis"
+version = "8.2.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/98/b959e0b1c336b3057d1e7b647dc4a11915be1b52314ee00ca85bde731f33/redis-8.2.1.tar.gz", hash = "sha256:5006c60d5f9d2e907cd8e6c6c86353cac4e98373a3325f12bbfca8d160c5f9c7", size = 5927942, upload-time = "2026-12-14T14:36:38.114Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e4/ac/32e3a507056214c5432fd1912784d1ba69330b0eef434873531c5b467994/redis-8.2.1-py3-none-any.whl", hash = "sha256:950fa56fe0e16d12f82ab793875f7516dcb3d0d42151accbdfed5a8775c971b1", size = 752147, upload-time = "2026-12-14T14:36:36.881Z" },
 ]
 
 [[package]]

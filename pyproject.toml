@@ -11,6 +11,7 @@ license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "httpx>=0.27",
     "hydra-core",
     "omegaconf",
     "orjson",
@@ -22,6 +23,8 @@ dependencies = [
 
 [project.optional-dependencies]
 swe = ["swebench==4.1.0"]
+trainer = ["fastapi>=0.115", "pydantic>=2", "uvicorn"]
+kvrocks = ["redis>=6,<9"]
 ucx = ["ucxx-cu13==0.51.1"]
 vllm = [
     "verl[vllm]",
@@ -111,6 +114,7 @@ fsdp = [
     # synced from pinned verl (end)
 ]
 megatron = [
+    "laminar[trainer]",
     "verl[megatron]",
     # synced from pinned verl (begin)
     "torch==2.13.0",
@@ -211,6 +215,7 @@ override-dependencies = [
 ]
 constraint-dependencies = [
     "numpy<2.5",
+    "flash-attn==2.8.3+cute.split.d51a4a1",
 ]
 
 [[tool.uv.dependency-metadata]]
